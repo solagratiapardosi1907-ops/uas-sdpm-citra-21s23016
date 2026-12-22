@@ -1,1 +1,1691 @@
+# Ekspor kode notebook UAS SDPM (Citra Pardosi, 21S23016).
+# Ditulis untuk Google Colab (memakai google.colab untuk unggah/unduh file).
+
+# %% Cell 1
+import sys, platform, random, re
+import numpy as np, pandas as pd, matplotlib.pyplot as plt, seaborn as sns
+import sklearn
+
+SEED = 42
+random.seed(SEED); np.random.seed(SEED)
+SENT = ['Negative', 'Positive']
+
+print('Python:', sys.version); print('Platform:', platform.platform())
+for name, mod in [('NumPy', np), ('Pandas', pd), ('scikit-learn', sklearn), ('Matplotlib', plt.matplotlib), ('Seaborn', sns)]:
+    print(f'{name}: {mod.__version__}')
+
+LOAD_FROM_DRIVE = False
+if LOAD_FROM_DRIVE:
+    from google.colab import drive
+    drive.mount('/content/drive')
+    file_path = '/content/drive/MyDrive/PRDECT-ID Dataset.csv'
+else:
+    from google.colab import files
+    csv_files = [n for n in files.upload() if n.lower().endswith('.csv')]
+    if not csv_files:
+        raise FileNotFoundError('Tidak ada CSV. Unduh PRDECT-ID Dataset.csv dari Mendeley Data resmi.')
+    file_path = csv_files[0]
+
+df_raw = pd.read_csv(file_path)
+print('Ukuran dataset:', df_raw.shape); display(df_raw.head())
+
+# %% Cell 2
+roles = {  # kolom: (definisi, peran, catatan)
+    'Category': ('Metadata kategori produk.', 'Dikeluarkan', 'Dipakai untuk analisis distribusi sentimen per kategori.'),
+    'Product Name': ('Nama produk yang diulas.', 'Variabel pengelompokan', 'Dipakai untuk group split agar produk tidak tumpang tindih antar subset; bukan fitur model.'),
+    'Location': ('Kota/lokasi toko atau penjual.', 'Dikeluarkan', 'Metadata; bukan fitur model teks.'),
+    'Price': ('Harga produk dalam rupiah.', 'Dikeluarkan', 'Metadata numerik; bukan fitur model teks.'),
+    'Overall Rating': ('Rating keseluruhan produk.', 'Dikeluarkan', 'Rentang teramati diperiksa sebagai batasan data; bukan rating ulasan individual.'),
+    'Number Sold': ('Jumlah produk terjual.', 'Dikeluarkan', 'Metadata produk.'),
+    'Total Review': ('Jumlah total ulasan produk.', 'Dikeluarkan', 'Metadata produk.'),
+    'Customer Rating': ('Rating pelanggan pada ulasan (1–5).', 'Dikeluarkan', 'Sangat berkaitan dengan sentimen; berisiko menjadi proxy label.'),
+    'Customer Review': ('Teks ulasan produk dari pelanggan.', 'Fitur utama', 'Satu-satunya input model klasifikasi sentimen.'),
+    'Sentiment': ('Label sentimen Positive atau Negative.', 'Target', 'Target klasifikasi biner utama.'),
+    'Emotion': ('Label emosi Anger, Fear, Happy, Love, atau Sadness.', 'Dikeluarkan', 'Hanya audit/analisis tambahan.'),
+}
+print('Kolom yang tidak ditemukan:', sorted(set(roles) - set(df_raw.columns)))
+
+data_dictionary = pd.DataFrame([{
+    'Variabel': c, 'Tipe Data': str(df_raw[c].dtype),
+    'Definisi': roles.get(c, ('Belum didefinisikan', 'Perlu ditinjau', ''))[0],
+    'Peran': roles.get(c, ('Belum didefinisikan', 'Perlu ditinjau', ''))[1],
+    'Jumlah Nilai Unik': df_raw[c].nunique(dropna=False), 'Missing': df_raw[c].isna().sum(),
+    'Catatan': roles.get(c, ('Belum didefinisikan', 'Perlu ditinjau', ''))[2],
+} for c in df_raw.columns])
+display(data_dictionary)
+
+print('Unit observasi: satu baris ulasan pelanggan pada satu produk Tokopedia.')
+print('Periode data: artikel Data in Brief tidak menyebut rentang tanggal pengambilan ulasan; periode dicatat sebagai tidak dilaporkan.')
+
+# %% Cell 3
+# --- Kualitas data ---
+print('Missing values per kolom:'); display(df_raw.isna().sum().rename('Jumlah Missing').to_frame())
+print('Duplikasi baris identik:', df_raw.duplicated().sum())
+print('Jumlah ulasan teks unik persis:', df_raw['Customer Review'].nunique())
+print('Jumlah kelas emosi:', df_raw['Emotion'].nunique())
+print('Label emosi:', sorted(df_raw['Emotion'].dropna().unique()))
+print('Label sentimen:', sorted(df_raw['Sentiment'].dropna().unique()))
+
+# --- Distribusi target ---
+sent_counts = df_raw['Sentiment'].value_counts().reindex(SENT, fill_value=0)
+display(pd.DataFrame({'Jumlah': sent_counts, 'Persentase (%)': (sent_counts / len(df_raw) * 100).round(2)}))
+plt.figure(figsize=(7, 4))
+ax = sns.barplot(x=sent_counts.index, y=sent_counts.values)
+plt.title('Distribusi Target Sentimen PRDECT-ID'); plt.xlabel('Sentimen'); plt.ylabel('Jumlah ulasan')
+for c in ax.containers: ax.bar_label(c)
+plt.tight_layout(); plt.show()
+
+# --- Audit kebocoran / proxy label ---
+print('Sentiment x Emotion (audit kebocoran):')
+display(pd.crosstab(df_raw['Sentiment'], df_raw['Emotion'], margins=True))
+print('Customer Rating x Sentiment (audit proxy label):')
+display(pd.crosstab(df_raw['Customer Rating'], df_raw['Sentiment'], margins=True))
+
+# --- Pemeriksaan privasi (nomor ukuran/kode bisa memicu false positive; tinjau manual) ---
+review_text = df_raw['Customer Review'].fillna('').astype(str)
+def looks_like_phone(t):
+    return any(len(re.sub(r'\D', '', c)) >= 9 for c in re.findall(r'(?<!\w)\+?\d[\d ().-]{7,}\d(?!\w)', t))
+masks = {
+    'rows_with_url': review_text.str.contains(r'(?:https?://|www\.)\S+', case=False, regex=True),
+    'rows_with_email': review_text.str.contains(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', case=False, regex=True),
+    'rows_with_phone_pattern': review_text.apply(looks_like_phone),
+    'rows_with_replacement_character_�': review_text.str.contains('\ufffd', regex=False),
+}
+print({k: int(v.sum()) for k, v in masks.items()})
+for k in list(masks)[:3]:
+    if masks[k].any(): display(df_raw.loc[masks[k], ['Customer Review']].head(10))
+
+# --- Struktur sampel dan proporsi sentimen per kategori ---
+category_summary = pd.crosstab(df_raw['Category'], df_raw['Sentiment']).reindex(columns=SENT, fill_value=0)
+category_summary['Total'] = category_summary.sum(axis=1)
+for s in SENT:
+    category_summary[f'{s} (%)'] = (category_summary[s] / category_summary['Total'] * 100).round(2)
+display(category_summary.sort_values('Total', ascending=False))
+
+(category_summary[SENT].div(category_summary['Total'], axis=0) * 100).plot(kind='bar', stacked=True, figsize=(14, 7))
+plt.title('Proporsi Sentimen per Kategori Produk'); plt.xlabel('Kategori'); plt.ylabel('Proporsi (%)'); plt.legend(title='Sentimen')
+plt.xticks(rotation=65, ha='right'); plt.tight_layout(); plt.show()
+print('Kategori tanpa ulasan negatif:', category_summary.index[category_summary['Negative'] == 0].tolist())
+
+# %% Cell 4
+numeric_cols = ['Price', 'Overall Rating', 'Number Sold', 'Total Review', 'Customer Rating']
+display(df_raw[numeric_cols].describe(percentiles=[.01, .25, .5, .75, .95, .99]).T)
+fig, axes = plt.subplots(len(numeric_cols), 1, figsize=(10, 13))
+for ax, col in zip(axes, numeric_cols):
+    sns.boxplot(x=df_raw[col], ax=ax); ax.set_title(f'Boxplot {col}')
+plt.tight_layout(); plt.show()
+
+# %% Cell 5
+df_audit = df_raw.copy()
+df_audit['review_norm'] = df_audit['Customer Review'].astype(str).str.lower().str.strip().str.replace(r'\s+', ' ', regex=True)
+df_no_exact_dup = df_audit.drop_duplicates().copy()
+
+# Konflik: teks ternormalisasi yang sama dengan lebih dari satu Sentiment.
+n_sent = df_no_exact_dup.groupby('review_norm')['Sentiment'].nunique()
+conflict_reviews = n_sent[n_sent > 1].index
+conflict_rows = df_no_exact_dup['review_norm'].isin(conflict_reviews)
+
+# Buang konflik label, simpan satu baris per teks, buang teks/target kosong.
+df_clean = df_no_exact_dup.loc[~conflict_rows].copy()
+rows_after_conflict = len(df_clean)
+df_clean = df_clean.drop_duplicates(subset='review_norm', keep='first').copy()
+rows_after_text_dedup = len(df_clean)
+df_clean['Customer Review'] = df_clean['Customer Review'].astype(str).str.strip()
+df_clean = df_clean[(df_clean['Customer Review'] != '') & df_clean['Sentiment'].notna()].copy()
+
+print({
+    'raw_rows': len(df_raw),
+    'exact_duplicate_rows_removed': int(df_raw.duplicated().sum()),
+    'after_exact_duplicate_removal': len(df_no_exact_dup),
+    'sentiment_conflict_groups': len(conflict_reviews),
+    'sentiment_conflict_rows_removed': int(conflict_rows.sum()),
+    'after_conflict_removal': rows_after_conflict,
+    'repeated_text_rows_removed_same_sentiment': rows_after_conflict - rows_after_text_dedup,
+    'after_one_row_per_normalized_text': rows_after_text_dedup,
+    'final_clean_rows': len(df_clean),
+})
+print('Distribusi target setelah pembersihan:')
+display(df_clean['Sentiment'].value_counts().reindex(SENT, fill_value=0).to_frame('Jumlah'))
+
+# %% Cell 6
+from sklearn.model_selection import StratifiedGroupKFold
+
+assert df_clean['Product Name'].notna().all(), 'Ada Product Name kosong; perlu penanganan sebelum group split.'
+X = df_clean['Customer Review'].astype(str).reset_index(drop=True)
+y = df_clean['Sentiment'].astype(str).reset_index(drop=True)
+groups = df_clean['Product Name'].astype(str).reset_index(drop=True)
+
+# 20 fold (~5% per fold): fold 0-2 validation, 3-5 test, sisanya (14 fold) train => ~15/15/70.
+fold_id = np.full(len(df_clean), -1, dtype=int)
+for fold, (_, idx) in enumerate(StratifiedGroupKFold(n_splits=20, shuffle=True, random_state=SEED).split(X, y, groups=groups)):
+    fold_id[idx] = fold
+assert (fold_id >= 0).all()
+
+train_df, val_df, test_df = (df_clean[m].copy() for m in (fold_id >= 6, fold_id < 3, (fold_id >= 3) & (fold_id < 6)))
+splits = {'train': train_df, 'validation': val_df, 'test': test_df}
+
+print('Ukuran split:', *map(len, splits.values()))
+print('Proporsi split:', *(len(d) / len(df_clean) for d in splits.values()))
+display(pd.DataFrame({k.capitalize(): d['Sentiment'].value_counts() for k, d in splits.items()}).reindex(SENT).fillna(0).astype(int))
+print('Jumlah produk unik:', {k: d['Product Name'].nunique() for k, d in splits.items()})
+
+# Verifikasi: tidak ada irisan teks maupun produk antar-split.
+norm = lambda s: set(s.astype(str).str.lower().str.strip().str.replace(r'\s+', ' ', regex=True))
+extractors = {'teks': lambda d: norm(d['Customer Review']), 'produk': lambda d: set(d['Product Name'].astype(str))}
+for kind, fn in extractors.items():
+    sets = {k: fn(d) for k, d in splits.items()}
+    for a, b in [('train', 'validation'), ('train', 'test'), ('validation', 'test')]:
+        n = len(sets[a] & sets[b]); print(f'Irisan {kind} {a}-{b}: {n}'); assert n == 0
+print('Lolos: tidak ada teks maupun produk yang sama antar-split.')
+
+# %% Cell 7
+eda = train_df.copy()
+eda['review_char_length'] = eda['Customer Review'].astype(str).str.len()
+eda['review_word_length'] = eda['Customer Review'].astype(str).str.split().str.len()
+display(eda[['review_char_length', 'review_word_length']].describe(percentiles=[.5, .9, .95, .99]))
+
+fig, (a1, a2) = plt.subplots(1, 2, figsize=(16, 5))
+sns.histplot(eda['review_word_length'], bins=40, kde=True, ax=a1)
+a1.set(title='Distribusi Panjang Ulasan — Data Latih Saja', xlabel='Jumlah kata', ylabel='Frekuensi')
+sns.boxplot(data=eda, x='Sentiment', y='review_word_length', order=SENT, ax=a2)
+a2.set(title='Panjang Ulasan per Sentimen — Data Latih', xlabel='Sentimen', ylabel='Jumlah kata')
+plt.tight_layout(); plt.show()
+
+# %% Cell 8
+# Input utama pemodelan: teks + label + split.
+model_data = pd.concat([d.assign(split=k) for k, d in splits.items()], ignore_index=True)
+model_data[['Customer Review', 'Sentiment', 'split']].rename(columns={'Customer Review': 'text', 'Sentiment': 'label'}).to_csv('prdect_id_sentiment_splits.csv', index=False)
+# Audit lengkap (metadata + Emotion) dan audit emosi (tidak dipakai model utama).
+df_clean.to_csv('prdect_id_clean_audited.csv', index=False)
+df_clean[['Customer Review', 'Sentiment', 'Emotion', 'Category', 'Product Name']].to_csv('prdect_id_emotion_audit.csv', index=False)
+print('File tersimpan: prdect_id_sentiment_splits.csv (input utama), prdect_id_clean_audited.csv (audit lengkap), prdect_id_emotion_audit.csv (audit emosi)')
+
+# %% Cell 9
+# Wawasan 1 — distribusi sentimen setelah pembersihan.
+cs = df_clean['Sentiment'].value_counts().reindex(SENT, fill_value=0)
+n = int(cs.sum())
+pct = (100 * cs / n) if n else cs * 0
+print('WAWASAN 1 — Distribusi sentimen setelah pembersihan')
+print(f"Dari {n:,} ulasan bersih, {int(cs['Negative']):,} ({pct['Negative']:.2f}%) Negative dan {int(cs['Positive']):,} ({pct['Positive']:.2f}%) Positive.")
+print('Implikasi: model perlu memperhatikan kedua kelas; Recall Negative tetap dipantau untuk mengurangi keluhan yang terlewat.\n')
+
+# Wawasan 2 — perbandingan kategori (minimal 30 ulasan agar kategori kecil tidak menyesatkan).
+cat = category_summary[category_summary['Total'] >= 30]
+print('WAWASAN 2 — Perbedaan sentimen antar kategori (kategori dengan minimal 30 ulasan)')
+if len(cat):
+    hi = cat.sort_values(['Negative (%)', 'Total'], ascending=[False, False]).iloc[0]
+    lo = cat.sort_values(['Negative (%)', 'Total'], ascending=[True, False]).iloc[0]
+    for label, r in [('tertinggi', hi), ('terendah', lo)]:
+        print(f"Proporsi Negative {label}: {r.name} = {r['Negative (%)']:.2f}% ({int(r['Negative'])}/{int(r['Total'])} ulasan).")
+    print('Implikasi: kategori dengan keluhan lebih tinggi dapat diprioritaskan untuk pemeriksaan kualitas, tetapi hasil sampel bukan estimasi prevalensi populasi.\n')
+else:
+    print('Tidak ada kategori yang memenuhi ambang 30 ulasan; jangan menarik perbandingan kategori.\n')
+
+# Wawasan 3 — rating sebagai proxy target (audit saja).
+rt = pd.crosstab(df_raw['Customer Rating'], df_raw['Sentiment']).reindex(columns=SENT, fill_value=0)
+print('WAWASAN 3 — Rating sebagai proxy target (audit saja)')
+for rating, r in rt.iterrows():
+    if r.sum():
+        print(f"Rating {rating}: {r['Negative']}/{r.sum()} Negative ({100*r['Negative']/r.sum():.1f}%), {r['Positive']}/{r.sum()} Positive ({100*r['Positive']/r.sum():.1f}%).")
+print('Implikasi: Customer Rating tidak dimasukkan sebagai fitur karena menjadi proxy yang sangat kuat dan tidak sesuai tujuan klasifikasi berbasis teks saja.')
+
+# %% Cell 10
+#TAHAP 3
+
+# %% Cell 11
+import os
+SEED = 42
+os.environ["PYTHONHASHSEED"] = str(SEED)
+os.environ["TF_DETERMINISTIC_OPS"] = "1"
+os.environ["TF_CUDNN_DETERMINISTIC"] = "1"
+
+import sys, time, random, json, platform, importlib.metadata as metadata
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import sklearn
+import tensorflow as tf
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.neural_network import MLPClassifier
+from sklearn.metrics import (accuracy_score, precision_score, recall_score,
+                             f1_score, classification_report, confusion_matrix,
+                             ConfusionMatrixDisplay)
+from tensorflow.keras import layers, models
+from tensorflow.keras.callbacks import EarlyStopping
+
+random.seed(SEED)
+np.random.seed(SEED)
+tf.keras.utils.set_random_seed(SEED)
+try:
+    tf.config.experimental.enable_op_determinism()
+    print("Deterministic TensorFlow ops: enabled")
+except (AttributeError, RuntimeError) as exc:
+    print("Peringatan: determinisme operasi tidak dapat diaktifkan:", exc)
+
+# Pastikan seluruh proses berjalan pada CPU.
+try:
+    tf.config.set_visible_devices([], "GPU")
+except RuntimeError:
+    pass
+
+print("Python:", sys.version)
+print("Platform:", platform.platform())
+print("NumPy:", np.__version__)
+print("Pandas:", pd.__version__)
+print("scikit-learn:", sklearn.__version__)
+print("TensorFlow:", tf.__version__)
+print("Matplotlib:", plt.matplotlib.__version__)
+print("Seaborn:", sns.__version__)
+print("GPU devices visible to TensorFlow:", tf.config.get_visible_devices("GPU"))
+
+# %% Cell 12
+LOAD_FROM_DRIVE = False
+if LOAD_FROM_DRIVE:
+    from google.colab import drive
+    drive.mount('/content/drive')
+    DATA_PATH = '/content/drive/MyDrive/prdect_id_sentiment_splits.csv'
+else:
+    from google.colab import files
+    uploaded = files.upload()
+    candidates = [name for name in uploaded if name.lower().endswith('.csv')]
+    if 'prdect_id_sentiment_splits.csv' in candidates:
+        DATA_PATH = 'prdect_id_sentiment_splits.csv'
+    elif len(candidates) == 1:
+        DATA_PATH = candidates[0]
+    else:
+        raise FileNotFoundError('Unggah tepat satu file prdect_id_sentiment_splits.csv hasil Tahap 2.')
+
+df = pd.read_csv(DATA_PATH)
+required = {'text', 'label', 'split'}
+missing = required - set(df.columns)
+if missing:
+    raise ValueError(f'Kolom wajib tidak ditemukan: {missing}')
+
+df = df.dropna(subset=['text', 'label', 'split']).copy()
+df['text'] = df['text'].astype(str).str.strip()
+df['label'] = df['label'].astype(str).str.strip().str.title()
+df['split'] = df['split'].astype(str).str.strip().str.lower()
+df = df[df['text'].ne('')].copy()
+
+# Normalisasi alias split agar notebook tetap robust.
+df['split'] = df['split'].replace({'val':'validation', 'valid':'validation', 'dev':'validation'})
+print('Ukuran data:', df.shape)
+print(df['split'].value_counts(dropna=False))
+print('Kelas target:', sorted(df['label'].unique()))
+display(df.head())
+
+# %% Cell 13
+LABEL_MAP = {'Negative': 0, 'Positive': 1}
+if set(df['label'].unique()) != set(LABEL_MAP):
+    raise ValueError(f'Label harus tepat Negative dan Positive. Ditemukan: {sorted(df.label.unique())}')
+if set(df['split'].unique()) != {'train', 'validation', 'test'}:
+    raise ValueError(f'Split harus train, validation, test. Ditemukan: {sorted(df.split.unique())}')
+
+train_df = df[df['split']=='train'].copy().reset_index(drop=True)
+val_df = df[df['split']=='validation'].copy().reset_index(drop=True)
+test_df = df[df['split']=='test'].copy().reset_index(drop=True)
+
+X_train = train_df['text'].to_numpy(dtype=str)
+X_val = val_df['text'].to_numpy(dtype=str)
+X_test = test_df['text'].to_numpy(dtype=str)
+y_train = train_df['label'].map(LABEL_MAP).to_numpy(dtype=np.int32)
+y_val = val_df['label'].map(LABEL_MAP).to_numpy(dtype=np.int32)
+y_test = test_df['label'].map(LABEL_MAP).to_numpy(dtype=np.int32)
+CLASS_NAMES = ['Negative', 'Positive']
+
+split_counts = pd.DataFrame({
+    'Train': train_df['label'].value_counts(),
+    'Validation': val_df['label'].value_counts(),
+    'Test': test_df['label'].value_counts()
+}).fillna(0).astype(int).reindex(CLASS_NAMES)
+display(split_counts)
+print('Ukuran:', len(train_df), len(val_df), len(test_df))
+print('Target encoding:', LABEL_MAP)
+
+if min(np.bincount(y_train, minlength=2)) == 0:
+    raise ValueError('Data latih harus memuat kedua kelas sentimen.')
+
+# %% Cell 14
+results = []
+validation_predictions = {}  # satu prediksi terbaru per nama model; aman saat sel model dijalankan ulang
+
+def evaluate_validation(model_name, y_true, y_pred, training_seconds):
+    row = {
+        'Model': model_name,
+        'Accuracy': accuracy_score(y_true, y_pred),
+        'Precision_macro': precision_score(y_true, y_pred, average='macro', zero_division=0),
+        'Recall_macro': recall_score(y_true, y_pred, average='macro', zero_division=0),
+        'Macro_F1': f1_score(y_true, y_pred, average='macro', zero_division=0),
+        'Recall_Negative': recall_score(y_true, y_pred, pos_label=0, zero_division=0),
+        'Training_seconds': training_seconds
+    }
+    results[:] = [r for r in results if r['Model'] != model_name]
+    results.append(row)
+    validation_predictions[model_name] = np.asarray(y_pred).astype(int)
+    print(f'\n=== {model_name} — validation ===')
+    print(classification_report(y_true, y_pred, labels=[0,1], target_names=CLASS_NAMES, zero_division=0))
+    cm = confusion_matrix(y_true, y_pred, labels=[0,1])
+    disp = ConfusionMatrixDisplay(cm, display_labels=CLASS_NAMES)
+    disp.plot(cmap='Blues', values_format='d')
+    plt.title(f'Confusion Matrix — {model_name} (Validation)')
+    plt.tight_layout()
+    plt.show()
+    return row
+# Class weight tidak digunakan: distribusi kelas pada data bersih relatif seimbang (sekitar 52:48), sehingga pembobotan tambahan berisiko menggeser keputusan model secara tidak perlu.
+
+# %% Cell 15
+tfidf = TfidfVectorizer(
+    max_features=12000,
+    ngram_range=(1, 2),
+    min_df=2,
+    max_df=0.98,
+    sublinear_tf=True,
+    strip_accents=None
+)
+X_train_tfidf = tfidf.fit_transform(X_train)
+X_val_tfidf = tfidf.transform(X_val)
+X_test_tfidf = tfidf.transform(X_test)
+print('TF-IDF shapes:', X_train_tfidf.shape, X_val_tfidf.shape, X_test_tfidf.shape)
+
+model_lr = LogisticRegression(
+    max_iter=1200,
+    C=1.0,
+    solver='liblinear',
+    random_state=SEED
+)
+t0 = time.time()
+model_lr.fit(X_train_tfidf, y_train)
+lr_seconds = time.time() - t0
+pred_lr = model_lr.predict(X_val_tfidf)
+evaluate_validation('TF-IDF + Logistic Regression', y_val, pred_lr, lr_seconds)
+
+# %% Cell 16
+model_mlp = MLPClassifier(
+    hidden_layer_sizes=(128,),
+    activation='relu',
+    solver='adam',
+    alpha=0.001,
+    batch_size=32,
+    learning_rate_init=0.001,
+    max_iter=35,
+    early_stopping=True,
+    validation_fraction=0.1,
+    n_iter_no_change=5,
+    random_state=SEED,
+    verbose=False
+)
+t0 = time.time()
+model_mlp.fit(X_train_tfidf, y_train)
+mlp_seconds = time.time() - t0
+pred_mlp = model_mlp.predict(X_val_tfidf)
+evaluate_validation('TF-IDF + MLP', y_val, pred_mlp, mlp_seconds)
+print('Iterasi MLP:', model_mlp.n_iter_)
+
+# %% Cell 17
+from tensorflow.keras.layers import TextVectorization
+
+# Panjang urutan: persentil ke-99 jumlah kata, dihitung dari DATA LATIH saja.
+train_word_len = np.array([len(t.split()) for t in X_train])
+MAX_SEQUENCE_LENGTH = max(int(np.percentile(train_word_len, 99)), 10)
+MAX_TOKENS = 12000        # sama dengan max_features pada TF-IDF
+EMBEDDING_DIM = 64
+BATCH_SIZE = 32
+
+# Vocabulary dibangun hanya dari data latih (tidak ada kebocoran dari validation/test).
+vectorizer = TextVectorization(
+    max_tokens=MAX_TOKENS,
+    standardize='lower_and_strip_punctuation',
+    output_mode='int',
+    output_sequence_length=MAX_SEQUENCE_LENGTH,
+)
+vectorizer.adapt(X_train.tolist())
+vocab_size = len(vectorizer.get_vocabulary())
+
+to_seq = lambda texts: vectorizer(tf.constant(texts.tolist())).numpy().astype('int32')
+X_train_seq, X_val_seq, X_test_seq = to_seq(X_train), to_seq(X_val), to_seq(X_test)
+
+print('MAX_SEQUENCE_LENGTH:', MAX_SEQUENCE_LENGTH, '| vocab_size:', vocab_size)
+print('Shape:', X_train_seq.shape, X_val_seq.shape, X_test_seq.shape)
+print('Ulasan latih terpotong (> panjang urutan): '
+      f'{(train_word_len > MAX_SEQUENCE_LENGTH).mean()*100:.2f}%')
+
+# %% Cell 18
+def build_cnn():
+    model = models.Sequential([
+        layers.Input(shape=(MAX_SEQUENCE_LENGTH,), dtype='int32'),
+        layers.Embedding(vocab_size, EMBEDDING_DIM, mask_zero=False),
+        layers.Conv1D(64, kernel_size=3, activation='relu'),
+        layers.GlobalMaxPooling1D(),
+        layers.Dropout(0.35),
+        layers.Dense(32, activation='relu'),
+        layers.Dropout(0.20),
+        layers.Dense(1, activation='sigmoid'),
+    ], name='cnn1d_sentiment')
+    model.compile(optimizer='adam', loss='binary_crossentropy', metrics=['accuracy'])
+    return model
+
+tf.keras.utils.set_random_seed(SEED)   # agar hasil reproducible saat sel dijalankan ulang
+model_cnn = build_cnn()
+model_cnn.summary()
+
+cnn_callback = EarlyStopping(monitor='val_loss', patience=2, restore_best_weights=True)
+t0 = time.time()
+history_cnn = model_cnn.fit(
+    X_train_seq, y_train,
+    validation_data=(X_val_seq, y_val),
+    epochs=8, batch_size=BATCH_SIZE,
+    callbacks=[cnn_callback], verbose=1,
+)
+cnn_seconds = time.time() - t0
+
+prob_cnn = model_cnn.predict(X_val_seq, batch_size=BATCH_SIZE, verbose=0).ravel()
+pred_cnn = (prob_cnn >= 0.5).astype(int)
+evaluate_validation('Embedding + CNN 1D', y_val, pred_cnn, cnn_seconds)
+
+# %% Cell 19
+def build_bilstm():
+    model = models.Sequential([
+        layers.Input(shape=(MAX_SEQUENCE_LENGTH,), dtype='int32'),
+        layers.Embedding(vocab_size, EMBEDDING_DIM, mask_zero=True),
+        layers.Bidirectional(layers.LSTM(32)),
+        layers.Dropout(0.35),
+        layers.Dense(32, activation='relu'),
+        layers.Dropout(0.20),
+        layers.Dense(1, activation='sigmoid')
+    ], name='bilstm_sentiment')
+    model.compile(optimizer='adam', loss='binary_crossentropy', metrics=['accuracy'])
+    return model
+
+model_bilstm = build_bilstm()
+model_bilstm.summary()
+bilstm_callback = EarlyStopping(monitor='val_loss', patience=2, restore_best_weights=True)
+t0 = time.time()
+history_bilstm = model_bilstm.fit(
+    X_train_seq, y_train,
+    validation_data=(X_val_seq, y_val),
+    epochs=8, batch_size=BATCH_SIZE,
+    callbacks=[bilstm_callback], verbose=1
+)
+bilstm_seconds = time.time() - t0
+prob_bilstm = model_bilstm.predict(X_val_seq, batch_size=BATCH_SIZE, verbose=0).ravel()
+pred_bilstm = (prob_bilstm >= 0.5).astype(int)
+evaluate_validation('Embedding + BiLSTM', y_val, pred_bilstm, bilstm_seconds)
+
+# %% Cell 20
+# Satu neuron dengan satu sampel dan target regresi sederhana.
+x = np.array([0.5, 0.8, 0.2], dtype=np.float64)
+w = np.array([0.4, 0.3, 0.6], dtype=np.float64)
+b = 0.1
+y_target = 0.7
+learning_rate = 0.05
+
+# Forward pass manual
+z = np.dot(x, w) + b
+a = max(0.0, z)  # ReLU
+loss = 0.5 * (a - y_target) ** 2
+
+# Backpropagation manual untuk ReLU
+dL_da = a - y_target
+dA_dZ = 1.0 if z > 0 else 0.0
+dL_dZ = dL_da * dA_dZ
+grad_w = dL_dZ * x
+grad_b = dL_dZ
+
+w_new = w - learning_rate * grad_w
+b_new = b - learning_rate * grad_b
+
+print('z (weighted sum):', z)
+print('a (ReLU):', a)
+print('loss sebelum update:', loss)
+print('gradien bobot:', grad_w)
+print('bobot sesudah update:', w_new)
+print('bias sesudah update:', b_new)
+
+# Verifikasi forward pass NumPy dengan Dense TensorFlow menggunakan bobot yang sama.
+dense = layers.Dense(1, activation='relu')
+dense.build((None, 3))
+dense.set_weights([w.reshape(3,1).astype('float32'), np.array([b], dtype='float32')])
+tf_output = dense(x.reshape(1,3).astype('float32')).numpy().ravel()[0]
+print('Output TensorFlow:', tf_output)
+print('Output NumPy:', a)
+print('Sama dalam toleransi 1e-6:', np.isclose(tf_output, a, atol=1e-6))
+# Blok kedua — satu neuron sigmoid untuk klasifikasi biner.
+# Gunakan satu logit z, target y dalam {0,1}, lalu hitung BCE dan gradien secara manual.
+z_bin = 0.8
+y_bin = 1.0
+sigmoid = lambda value: 1.0 / (1.0 + np.exp(-value))
+a_bin = sigmoid(z_bin)
+eps = 1e-7
+loss_manual_bce = -(y_bin * np.log(np.clip(a_bin, eps, 1-eps)) +
+                    (1-y_bin) * np.log(np.clip(1-a_bin, eps, 1-eps)))
+grad_z_bin = a_bin - y_bin
+
+# Bandingkan loss manual dengan implementasi Keras pada probabilitas yang sama.
+keras_bce = tf.keras.losses.BinaryCrossentropy(reduction='none')
+loss_keras_bce = float(keras_bce(np.array([[y_bin]], dtype='float32'),
+                                 np.array([[a_bin]], dtype='float32')).numpy()[0])
+print('--- Neuron sigmoid + binary cross-entropy ---')
+print('z:', z_bin)
+print('a = sigmoid(z):', a_bin)
+print('Target y:', y_bin)
+print('Loss BCE manual:', loss_manual_bce)
+print('Loss BCE Keras:', loss_keras_bce)
+print('Gradien dL/dz = a - y:', grad_z_bin)
+print('Selisih loss manual vs Keras:', abs(loss_manual_bce-loss_keras_bce))
+print('Sesuai toleransi 1e-6:', np.isclose(loss_manual_bce, loss_keras_bce, atol=1e-6))
+
+# %% Cell 21
+results_df = pd.DataFrame(results).sort_values('Macro_F1', ascending=False).reset_index(drop=True)
+display(results_df.style.format({
+    'Accuracy':'{:.4f}', 'Precision_macro':'{:.4f}',
+    'Recall_macro':'{:.4f}', 'Macro_F1':'{:.4f}',
+    'Recall_Negative':'{:.4f}', 'Training_seconds':'{:.2f}'
+}))
+
+plt.figure(figsize=(10,5))
+sns.barplot(data=results_df, x='Model', y='Macro_F1')
+plt.ylim(0,1)
+plt.title('Perbandingan Macro F1 — Validation Set')
+plt.xlabel('Model'); plt.ylabel('Macro F1')
+plt.xticks(rotation=20, ha='right')
+plt.tight_layout(); plt.show()
+
+# %% Cell 22
+## Contoh prediksi benar dan salah pada validation set
+
+# Pilih model dengan Macro F1 validation tertinggi. Contoh ini bersifat diagnostik,
+# bukan bukti penyebab kausal kesalahan model.
+best_model_name = results_df.iloc[0]["Model"]
+best_pred = validation_predictions[best_model_name]
+example_df = val_df.reset_index(drop=True).copy()
+example_df["y_true"] = y_val
+example_df["y_pred"] = best_pred
+example_df["Label aktual"] = example_df["y_true"].map({0:"Negative", 1:"Positive"})
+example_df["Prediksi"] = example_df["y_pred"].map({0:"Negative", 1:"Positive"})
+example_df["Status"] = np.where(example_df["y_true"] == example_df["y_pred"], "Benar", "Salah")
+
+# Heuristik kata hanya membantu pembacaan contoh; bukan penjelasan internal model.
+positive_cues = {"bagus", "baik", "puas", "mantap", "suka", "terima kasih", "recommended", "cepat"}
+negative_cues = {"buruk", "kecewa", "rusak", "lambat", "tidak", "kurang", "jelek", "cacat", "kecewa"}
+def inspect_text_cues(text):
+    t = str(text).lower()
+    pos = [w for w in positive_cues if w in t]
+    neg = [w for w in negative_cues if w in t]
+    if pos and neg:
+        return f"Sinyal campuran (positif: {', '.join(pos[:3])}; negatif: {', '.join(neg[:3])}); konteks/negasi mungkin sulit ditangkap."
+    if pos:
+        return f"Ada indikasi kata positif ({', '.join(pos[:4])}); tetap periksa konteks kalimat."
+    if neg:
+        return f"Ada indikasi kata negatif ({', '.join(neg[:4])}); tetap periksa konteks kalimat."
+    return "Tidak ada kata petunjuk sederhana yang terdeteksi; bisa terkait sinonim, bahasa informal, typo, atau konteks."
+
+example_df["Catatan pemeriksaan"] = example_df["text"].apply(inspect_text_cues)
+correct_examples = example_df[example_df["Status"] == "Benar"].head(4)
+wrong_examples = example_df[example_df["Status"] == "Salah"].head(4)
+print("Model terpilih berdasarkan Macro F1 validation:", best_model_name)
+print("Contoh prediksi BENAR:")
+display(correct_examples[["text", "Label aktual", "Prediksi", "Catatan pemeriksaan"]])
+print("Contoh prediksi SALAH:")
+display(wrong_examples[["text", "Label aktual", "Prediksi", "Catatan pemeriksaan"]])
+print("Catatan: alasan di atas merupakan hipotesis untuk pemeriksaan manual. Kesalahan dapat dipengaruhi negasi, sarkasme, konteks, typo, kosakata domain, atau keterbatasan label; jangan menyatakan penyebab pasti hanya dari satu contoh.")
+
+# %% Cell 23
+for name, hist in [('CNN 1D', history_cnn), ('BiLSTM', history_bilstm)]:
+    plt.figure(figsize=(7,4))
+    plt.plot(hist.history['loss'], label='Training loss')
+    plt.plot(hist.history['val_loss'], label='Validation loss')
+    plt.title(f'Learning Curve — {name}')
+    plt.xlabel('Epoch'); plt.ylabel('Binary cross-entropy')
+    plt.legend(); plt.tight_layout(); plt.show()
+
+# %% Cell 24
+import joblib
+
+os.makedirs('stage3_artifacts', exist_ok=True)
+joblib.dump(tfidf, 'stage3_artifacts/tfidf_vectorizer.joblib')
+joblib.dump(model_lr, 'stage3_artifacts/logistic_regression.joblib')
+joblib.dump(model_mlp, 'stage3_artifacts/mlp_model.joblib')
+model_cnn.save('stage3_artifacts/cnn1d_model.keras')
+model_bilstm.save('stage3_artifacts/bilstm_model.keras')
+
+# Simpan konfigurasi preprocessing dan pemetaan label.
+config = {
+    'target': 'Sentiment', 'input': 'text',
+    'label_map': LABEL_MAP, 'class_names': CLASS_NAMES,
+    'max_tokens': MAX_TOKENS,
+    'max_sequence_length': MAX_SEQUENCE_LENGTH,
+    'tfidf_max_features': 12000, 'tfidf_ngram_range': [1, 2],
+    'mlp_hidden_layer_sizes': [128], 'mlp_alpha': 0.001, 'mlp_max_iter': 35,
+    'cnn_filters': 64, 'bilstm_units_per_direction': 32, 'batch_size': BATCH_SIZE,
+    'class_weight': None,
+    'embedding_dim': EMBEDDING_DIM,
+    'seed': SEED,
+    'note': 'Model utama hanya menggunakan teks ulasan; Emotion dan Customer Rating dikecualikan.'
+}
+with open('stage3_artifacts/model_config.json', 'w', encoding='utf-8') as f:
+    json.dump(config, f, ensure_ascii=False, indent=2)
+results_df.to_csv('stage3_artifacts/validation_model_comparison.csv', index=False)
+
+# Simpan vectorizer Keras sebagai model terpisah (nama variabel di Sel A: `vectorizer`).
+vectorizer_export = models.Sequential([
+    layers.Input(shape=(1,), dtype=tf.string),
+    vectorizer
+])
+vectorizer_export.save('stage3_artifacts/text_vectorizer.keras')
+
+print('Artefak tersimpan di stage3_artifacts/:')
+for f in sorted(os.listdir('stage3_artifacts')):
+    print('-', f)
+
+# %% Cell 25
+#TAHAP 4
+
+# %% Cell 26
+import os, sys, time, json, random, platform, warnings, zipfile
+from pathlib import Path
+
+SEED = 42
+os.environ['PYTHONHASHSEED'] = str(SEED)
+os.environ['TF_DETERMINISTIC_OPS'] = '1'
+os.environ['TF_CUDNN_DETERMINISTIC'] = '1'
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import sklearn
+import tensorflow as tf
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.neural_network import MLPClassifier
+from sklearn.metrics import (accuracy_score, precision_score, recall_score, f1_score,
+    classification_report, confusion_matrix, ConfusionMatrixDisplay, roc_auc_score,
+    precision_recall_fscore_support)
+from tensorflow.keras import layers, models
+from tensorflow.keras.callbacks import EarlyStopping
+import joblib
+
+random.seed(SEED)
+np.random.seed(SEED)
+tf.keras.utils.set_random_seed(SEED)
+try:
+    tf.config.experimental.enable_op_determinism()
+    print('Determinisme operasi TensorFlow: aktif')
+except (AttributeError, RuntimeError) as exc:
+    print('Catatan determinisme TensorFlow:', exc)
+try:
+    tf.config.set_visible_devices([], 'GPU')
+except RuntimeError:
+    pass
+
+print('Python:', sys.version)
+print('Platform:', platform.platform())
+print('NumPy:', np.__version__)
+print('Pandas:', pd.__version__)
+print('scikit-learn:', sklearn.__version__)
+print('TensorFlow:', tf.__version__)
+print('GPU terlihat:', tf.config.get_visible_devices('GPU'))
+
+# %% Cell 27
+LOAD_FROM_DRIVE = False
+if LOAD_FROM_DRIVE:
+    from google.colab import drive
+    drive.mount('/content/drive')
+    DATA_PATH = '/content/drive/MyDrive/prdect_id_sentiment_splits.csv'
+else:
+    from google.colab import files
+    uploaded = files.upload()
+    candidates = [n for n in uploaded if n.lower().endswith('.csv')]
+    if 'prdect_id_sentiment_splits.csv' in candidates:
+        DATA_PATH = 'prdect_id_sentiment_splits.csv'
+    elif len(candidates) == 1:
+        DATA_PATH = candidates[0]
+    else:
+        raise FileNotFoundError('Unggah satu file prdect_id_sentiment_splits.csv hasil Tahap 2.')
+
+df = pd.read_csv(DATA_PATH)
+required = {'text', 'label', 'split'}
+missing = required - set(df.columns)
+if missing:
+    raise ValueError(f'Kolom wajib tidak tersedia: {missing}')
+df = df.dropna(subset=['text','label','split']).copy()
+df['text'] = df['text'].astype(str).str.strip()
+df['label'] = df['label'].astype(str).str.strip().str.title()
+df['split'] = df['split'].astype(str).str.strip().str.lower().replace({'val':'validation','valid':'validation','dev':'validation'})
+df = df[df['text'].ne('')].reset_index(drop=True)
+LABEL_MAP = {'Negative': 0, 'Positive': 1}
+CLASS_NAMES = ['Negative', 'Positive']
+if set(df['label'].unique()) != set(LABEL_MAP):
+    raise ValueError(f'Label harus Negative dan Positive. Ditemukan: {sorted(df.label.unique())}')
+if set(df['split'].unique()) != {'train','validation','test'}:
+    raise ValueError(f'Split harus train, validation, test. Ditemukan: {sorted(df.split.unique())}')
+
+train_df = df[df.split == 'train'].reset_index(drop=True)
+val_df = df[df.split == 'validation'].reset_index(drop=True)
+# Test dipisahkan, tetapi labelnya tidak dipakai sampai sel evaluasi akhir.
+test_df = df[df.split == 'test'].reset_index(drop=True)
+X_train = train_df.text.to_numpy(dtype=str)
+X_val = val_df.text.to_numpy(dtype=str)
+y_train = train_df.label.map(LABEL_MAP).to_numpy(dtype=np.int32)
+y_val = val_df.label.map(LABEL_MAP).to_numpy(dtype=np.int32)
+
+print('Jumlah train:', len(train_df), '| validation:', len(val_df), '| test (disimpan):', len(test_df))
+display(pd.DataFrame({'Train':train_df.label.value_counts(), 'Validation':val_df.label.value_counts()}).reindex(CLASS_NAMES).fillna(0).astype(int))
+print('Fitur model:', 'text')
+print('Target:', 'label')
+
+# %% Cell 28
+def normalize_informal_text(text):
+    import re
+    t = str(text).lower().strip()
+    # Seragamkan negasi dan singkatan yang lazim; jangan menghapus kata sentimen.
+    slang = {
+        'nggak':'tidak', 'enggak':'tidak', 'gak':'tidak', 'ga':'tidak', 'gk':'tidak',
+        'tdk':'tidak', 'ngga':'tidak', 'bgt':'banget', 'bgtt':'banget',
+        'udh':'sudah', 'udah':'sudah', 'blm':'belum', 'aja':'saja',
+        'krn':'karena', 'karna':'karena', 'dgn':'dengan', 'yg':'yang',
+    }
+    for src, dst in slang.items():
+        t = re.sub(r'(?<!\w)' + re.escape(src) + r'(?!\w)', dst, t)
+    t = re.sub(r'(https?://|www\.)\S+', ' URL ', t)
+    t = re.sub(r'\d+', ' ANGKA ', t)
+    t = re.sub(r'([!?.,])\1{1,}', r'\1', t)
+    t = re.sub(r'[^\w\s!?.,]', ' ', t)
+    t = re.sub(r'\s+', ' ', t).strip()
+    return t
+
+def calc_metrics(y_true, y_pred, y_prob=None):
+    out = {
+        'Accuracy': accuracy_score(y_true, y_pred),
+        'Macro_F1': f1_score(y_true, y_pred, average='macro', zero_division=0),
+        'Recall_Negative': recall_score(y_true, y_pred, pos_label=0, zero_division=0),
+        'Precision_Negative': precision_score(y_true, y_pred, pos_label=0, zero_division=0),
+        'Precision_macro': precision_score(y_true, y_pred, average='macro', zero_division=0),
+        'Recall_macro': recall_score(y_true, y_pred, average='macro', zero_division=0)
+    }
+    out['ROC_AUC'] = roc_auc_score(y_true, y_prob) if y_prob is not None and len(np.unique(y_true)) == 2 else np.nan
+    return out
+
+experiment_rows = []
+experiment_objects = {}
+history_objects = {}
+
+def log_validation(exp_id, question, variant, family, seed, config, y_prob, seconds,
+                   model, vectorizer=None, history=None, parameter_count=np.nan):
+    y_pred = (np.asarray(y_prob).ravel() >= 0.5).astype(int)
+    metrics = calc_metrics(y_val, y_pred, np.asarray(y_prob).ravel())
+    row = {'Experiment_ID':exp_id, 'Pertanyaan':question, 'Varian':variant,
+           'Model':family, 'Seed':int(seed), **config, **metrics,
+           'Training_seconds':float(seconds), 'Parameter_count':parameter_count}
+    key = f'{exp_id}_{variant}'.replace(' ','_')
+    experiment_rows.append(row)
+    experiment_objects[key] = {'model':model, 'vectorizer':vectorizer, 'family':family,
+                               'probability':np.asarray(y_prob).ravel(), 'seed':seed,
+                               'config':config, 'history':history}
+    if history is not None:
+        history_objects[key] = history
+    print(f'{key}: Macro F1={metrics["Macro_F1"]:.4f}; Recall Negative={metrics["Recall_Negative"]:.4f}; Accuracy={metrics["Accuracy"]:.4f}; waktu={seconds:.2f} detik')
+    return key
+
+print('Contoh normalisasi:')
+for s in ['barang bagusss!!! pengiriman cepet bgt', 'gak sesuai, kecewaaa']:
+    print(s, '=>', normalize_informal_text(s))
+
+# %% Cell 29
+E01_QUESTION = 'Apakah penanganan teks informal mengubah baseline?'
+E01_BASE = {'max_features':12000, 'ngram_range':(1,2), 'C':1.0}
+for variant, transform in [('Mentah', lambda x: x), ('Normalisasi', lambda x: [normalize_informal_text(t) for t in x])]:
+    xtr_text = transform(X_train); xva_text = transform(X_val)
+    vec = TfidfVectorizer(max_features=E01_BASE['max_features'], ngram_range=E01_BASE['ngram_range'],
+                          min_df=2, max_df=0.98, sublinear_tf=True)
+    Xtr = vec.fit_transform(xtr_text); Xva = vec.transform(xva_text)
+    model = LogisticRegression(max_iter=1500, C=E01_BASE['C'], solver='liblinear', random_state=SEED)
+    t0=time.time(); model.fit(Xtr,y_train); seconds=time.time()-t0
+    prob=model.predict_proba(Xva)[:,1]
+    log_validation('E01', E01_QUESTION, variant, 'Logistic Regression', SEED,
+        {'C':1.0,'TFIDF_max_features':12000,'Ngram':'(1,2)','Preprocessing':variant,
+         'Feature_count_actual':Xtr.shape[1]}, prob, seconds, model, vec)
+
+# %% Cell 30
+E02_QUESTION = 'Seberapa sensitif baseline terhadap regularisasi?'
+for variant, c_value in [('Sebelum_C1.0',1.0), ('Sesudah_C0.5',0.5)]:
+    vec=TfidfVectorizer(max_features=12000,ngram_range=(1,2),min_df=2,max_df=0.98,sublinear_tf=True)
+    Xtr=vec.fit_transform(X_train); Xva=vec.transform(X_val)
+    model=LogisticRegression(max_iter=1500,C=c_value,solver='liblinear',random_state=SEED)
+    t0=time.time(); model.fit(Xtr,y_train); seconds=time.time()-t0
+    prob=model.predict_proba(Xva)[:,1]
+    log_validation('E02',E02_QUESTION,variant,'Logistic Regression',SEED,
+        {'C':c_value,'TFIDF_max_features':12000,'Ngram':'(1,2)','Feature_count_actual':Xtr.shape[1]},
+        prob,seconds,model,vec)
+
+# %% Cell 31
+MAX_TOKENS=12000
+MAX_SEQUENCE_LENGTH=120
+BATCH_SIZE=32
+EPOCHS=8
+
+text_vectorizer=layers.TextVectorization(max_tokens=MAX_TOKENS,output_mode='int',
+    output_sequence_length=MAX_SEQUENCE_LENGTH,standardize='lower_and_strip_punctuation')
+text_vectorizer.adapt(tf.data.Dataset.from_tensor_slices(X_train).batch(256))
+vocab_size=len(text_vectorizer.get_vocabulary())
+Xtr_seq=text_vectorizer(tf.constant(X_train)).numpy()
+Xva_seq=text_vectorizer(tf.constant(X_val)).numpy()
+print('Vocabulary:',vocab_size,'| train:',Xtr_seq.shape,'| validation:',Xva_seq.shape)
+
+# %% Cell 32
+def make_optimizer(name, learning_rate):
+    name=name.lower()
+    if name=='adam': return tf.keras.optimizers.Adam(learning_rate=learning_rate)
+    if name=='rmsprop': return tf.keras.optimizers.RMSprop(learning_rate=learning_rate)
+    if name=='sgd': return tf.keras.optimizers.SGD(learning_rate=learning_rate, momentum=0.0)
+    raise ValueError('Optimizer tidak dikenal: '+name)
+
+def build_text_model(family, dropout=0.3, optimizer='adam', learning_rate=0.001,
+                     embedding_dim=64, filters=64, kernel_size=3, lstm_units=32):
+    inp=layers.Input(shape=(MAX_SEQUENCE_LENGTH,),dtype='int32')
+    x=layers.Embedding(vocab_size,embedding_dim,mask_zero=(family=='BiLSTM'))(inp)
+    if family=='CNN 1D':
+        x=layers.Conv1D(filters,kernel_size,activation='relu',padding='same')(x)
+        x=layers.GlobalMaxPooling1D()(x)
+        x=layers.Dropout(dropout)(x)
+        x=layers.Dense(64,activation='relu')(x)
+        x=layers.Dropout(dropout)(x)
+    elif family=='BiLSTM':
+        x=layers.Bidirectional(layers.LSTM(lstm_units,dropout=dropout,recurrent_dropout=0.0))(x)
+        x=layers.Dropout(dropout)(x)
+        x=layers.Dense(64,activation='relu')(x)
+    else:
+        raise ValueError('family harus CNN 1D atau BiLSTM')
+    out=layers.Dense(1,activation='sigmoid')(x)
+    model=models.Model(inp,out)
+    model.compile(optimizer=make_optimizer(optimizer,learning_rate),loss='binary_crossentropy',metrics=['accuracy'])
+    return model
+
+def fit_keras(family, cfg, seed):
+    tf.keras.backend.clear_session()
+    tf.keras.utils.set_random_seed(seed)
+    model=build_text_model(family,dropout=cfg.get('dropout',0.3),
+        optimizer=cfg.get('optimizer','adam'),learning_rate=cfg.get('learning_rate',0.001),
+        embedding_dim=cfg.get('embedding_dim',64),filters=cfg.get('filters',64),
+        kernel_size=cfg.get('kernel_size',3),lstm_units=cfg.get('lstm_units',32))
+    callbacks=[EarlyStopping(monitor='val_loss',patience=2,restore_best_weights=True,verbose=0)]
+    t0=time.time()
+    hist=model.fit(Xtr_seq,y_train,validation_data=(Xva_seq,y_val),epochs=EPOCHS,
+        batch_size=BATCH_SIZE,callbacks=callbacks,verbose=0)
+    seconds=time.time()-t0
+    prob=model.predict(Xva_seq,batch_size=BATCH_SIZE,verbose=0).ravel()
+    return model,prob,seconds,hist
+
+# %% Cell 33
+E03_QUESTION='Apakah menambah lapisan/neuron MLP berguna?'
+mlp_vec=TfidfVectorizer(max_features=12000,ngram_range=(1,2),min_df=2,max_df=0.98,sublinear_tf=True)
+Xtr_mlp=mlp_vec.fit_transform(X_train); Xva_mlp=mlp_vec.transform(X_val)
+for variant, hidden in [('Sebelum_128',(128,)),('Sesudah_128_64',(128,64))]:
+    model=MLPClassifier(hidden_layer_sizes=hidden,activation='relu',solver='adam',alpha=0.001,
+        batch_size=32,learning_rate_init=0.001,max_iter=40,early_stopping=True,
+        validation_fraction=0.1,n_iter_no_change=5,random_state=SEED,verbose=False)
+    t0=time.time(); model.fit(Xtr_mlp,y_train); seconds=time.time()-t0
+    prob=model.predict_proba(Xva_mlp)[:,1]
+    key=log_validation('E03',E03_QUESTION,variant,'MLP',SEED,
+        {'Hidden_layer_sizes':str(hidden),'Alpha':0.001,'Max_iter':40,'Internal_validation_fraction':0.1,
+         'Feature_count_actual':Xtr_mlp.shape[1]},prob,seconds,model,mlp_vec)
+    print('Iterasi aktual:',model.n_iter_,'| early stopping internal:',model.early_stopping)
+
+# %% Cell 34
+E04_QUESTION='Optimizer mana yang lebih stabil untuk CNN 1D?'
+cnn_optimizer_histories={}
+for optimizer_name in ['adam','rmsprop','sgd']:
+    cfg={'dropout':0.3,'optimizer':optimizer_name,'learning_rate':0.001,'embedding_dim':64,'filters':64,'kernel_size':3}
+    model,prob,seconds,hist=fit_keras('CNN 1D',cfg,SEED)
+    key=log_validation('E04',E04_QUESTION,optimizer_name.upper(),'CNN 1D',SEED,
+        {'Optimizer':optimizer_name,'Learning_rate':0.001,'Dropout':0.3,'Filters':64,'Kernel_size':3},
+        prob,seconds,model,None,hist,model.count_params())
+    cnn_optimizer_histories[optimizer_name]=hist
+
+plt.figure(figsize=(9,5))
+for name,hist in cnn_optimizer_histories.items():
+    plt.plot(hist.history['val_loss'],label=f'{name} validation')
+plt.xlabel('Epoch'); plt.ylabel('Binary cross-entropy'); plt.title('E04 — Validation loss menurut optimizer')
+plt.legend(); plt.tight_layout(); plt.show()
+
+# %% Cell 35
+E05_QUESTION='Bagaimana learning rate memengaruhi konvergensi dan generalisasi?'
+cnn_lr_histories={}
+for variant,lr in [('Sebelum_LR_0.001',0.001),('Sesudah_LR_0.0003',0.0003)]:
+    cfg={'dropout':0.3,'optimizer':'adam','learning_rate':lr,'embedding_dim':64,'filters':64,'kernel_size':3}
+    model,prob,seconds,hist=fit_keras('CNN 1D',cfg,SEED)
+    key=log_validation('E05',E05_QUESTION,variant,'CNN 1D',SEED,
+        {'Optimizer':'adam','Learning_rate':lr,'Dropout':0.3,'Filters':64,'Kernel_size':3},
+        prob,seconds,model,None,hist,model.count_params())
+    cnn_lr_histories[variant]=hist
+
+plt.figure(figsize=(9,5))
+for name,hist in cnn_lr_histories.items():
+    plt.plot(hist.history['val_loss'],label=name)
+plt.xlabel('Epoch'); plt.ylabel('Binary cross-entropy'); plt.title('E05 — Validation loss menurut learning rate')
+plt.legend(); plt.tight_layout(); plt.show()
+
+# %% Cell 36
+E06_QUESTION='Apakah dropout mengurangi overfitting CNN?'
+cnn_dropout_histories={}
+for variant,drop in [('Sebelum_Dropout_0.2',0.2),('Sesudah_Dropout_0.5',0.5)]:
+    cfg={'dropout':drop,'optimizer':'adam','learning_rate':0.001,'embedding_dim':64,'filters':64,'kernel_size':3}
+    model,prob,seconds,hist=fit_keras('CNN 1D',cfg,SEED)
+    key=log_validation('E06',E06_QUESTION,variant,'CNN 1D',SEED,
+        {'Optimizer':'adam','Learning_rate':0.001,'Dropout':drop,'Filters':64,'Kernel_size':3},
+        prob,seconds,model,None,hist,model.count_params())
+    cnn_dropout_histories[variant]=hist
+
+plt.figure(figsize=(9,5))
+for name,hist in cnn_dropout_histories.items():
+    plt.plot(hist.history['loss'],linestyle='--',label=f'{name} train')
+    plt.plot(hist.history['val_loss'],label=f'{name} validation')
+plt.xlabel('Epoch'); plt.ylabel('Binary cross-entropy'); plt.title('E06 — Train dan validation loss')
+plt.legend(); plt.tight_layout(); plt.show()
+
+# %% Cell 37
+E07_QUESTION='Apakah BiLSTM lebih baik dari CNN 1D dan berapa biaya komputasinya?'
+architecture_histories={}
+for family in ['CNN 1D','BiLSTM']:
+    cfg={'dropout':0.3,'optimizer':'adam','learning_rate':0.001,'embedding_dim':64,
+         'filters':64,'kernel_size':3,'lstm_units':32}
+    model,prob,seconds,hist=fit_keras(family,cfg,SEED)
+    key=log_validation('E07',E07_QUESTION,family,family,SEED,
+        {'Architecture':family,'Optimizer':'adam','Learning_rate':0.001,'Dropout':0.3,
+         'Embedding':64,'Filters_or_LSTM_units':64 if family=='CNN 1D' else 32},
+        prob,seconds,model,None,hist,model.count_params())
+    architecture_histories[family]=hist
+
+# %% Cell 38
+results_df=pd.DataFrame(experiment_rows)
+metric_cols=['Accuracy','Macro_F1','Recall_Negative','Training_seconds']
+display(results_df.sort_values(['Experiment_ID','Varian']).style.format({c:'{:.4f}' for c in metric_cols}))
+
+# Hitung perubahan setelah perlakuan terhadap baseline pada setiap eksperimen.
+comparisons=[]
+for exp_id, group in results_df.groupby('Experiment_ID',sort=True):
+    if exp_id not in ['E01','E02','E03','E04','E05','E06']:
+        continue
+    base=group.iloc[0]
+    for _,row in group.iloc[1:].iterrows():
+        comparisons.append({'Experiment_ID':exp_id,'Baseline':base['Varian'],'Perubahan':row['Varian'],
+            'Delta_Macro_F1':row['Macro_F1']-base['Macro_F1'],
+            'Delta_Recall_Negative':row['Recall_Negative']-base['Recall_Negative'],
+            'Delta_Accuracy':row['Accuracy']-base['Accuracy'],
+            'Delta_Training_seconds':row['Training_seconds']-base['Training_seconds']})
+comparison_df=pd.DataFrame(comparisons)
+# E07: bandingkan BiLSTM terhadap CNN sebagai baseline arsitektur.
+e07=results_df[results_df['Experiment_ID']=='E07'].set_index('Varian')
+if 'CNN 1D' in e07.index and 'BiLSTM' in e07.index:
+    base=e07.loc['CNN 1D']; changed=e07.loc['BiLSTM']
+    comparisons.append({'Experiment_ID':'E07','Baseline':'CNN 1D','Perubahan':'BiLSTM',
+        'Delta_Macro_F1':changed['Macro_F1']-base['Macro_F1'],
+        'Delta_Recall_Negative':changed['Recall_Negative']-base['Recall_Negative'],
+        'Delta_Accuracy':changed['Accuracy']-base['Accuracy'],
+        'Delta_Training_seconds':changed['Training_seconds']-base['Training_seconds']})
+comparison_df=pd.DataFrame(comparisons)
+display(comparison_df.style.format({c:'{:+.4f}' for c in comparison_df.columns if c.startswith('Delta_')}))
+
+plt.figure(figsize=(12,5))
+sns.barplot(data=results_df,x='Experiment_ID',y='Macro_F1',hue='Varian')
+plt.ylim(0,1); plt.title('Macro F1 validation perbandingan varian'); plt.tight_layout(); plt.show()
+
+# %% Cell 39
+selection_pool=results_df[results_df['Experiment_ID'].isin(['E01','E02','E03','E04','E05','E06','E07'])].copy()
+selection_pool=selection_pool.sort_values(['Macro_F1','Recall_Negative','Training_seconds'],ascending=[False,False,True]).reset_index(drop=True)
+display(selection_pool.head(10))
+best_row=selection_pool.iloc[0]
+best_key=f"{best_row['Experiment_ID']}_{best_row['Varian']}".replace(' ','_')
+best_spec=experiment_objects[best_key]
+print('Kandidat terpilih:',best_key)
+print('Model:',best_spec['family'])
+print('Macro F1 validation:',round(float(best_row['Macro_F1']),4))
+print('Recall Negative validation:',round(float(best_row['Recall_Negative']),4))
+
+# %% Cell 40
+def refit_selected_candidate(spec, seed):
+    family=spec['family']
+    cfg=spec['config']
+    if family in ['Logistic Regression','MLP']:
+        preprocessing=cfg.get('Preprocessing','Mentah')
+        transform=(lambda x:x) if preprocessing=='Mentah' else (lambda x:[normalize_informal_text(t) for t in x])
+        xtr=transform(X_train); xva=transform(X_val)
+        vec=TfidfVectorizer(max_features=12000,ngram_range=(1,2),min_df=2,max_df=0.98,sublinear_tf=True)
+        Xtr=vec.fit_transform(xtr); Xva=vec.transform(xva)
+        if family=='Logistic Regression':
+            cval=float(cfg.get('C',1.0))
+            model=LogisticRegression(max_iter=1500,C=cval,solver='liblinear',random_state=seed)
+        else:
+            hidden=__import__('ast').literal_eval(cfg['Hidden_layer_sizes']) if isinstance(cfg['Hidden_layer_sizes'],str) else cfg['Hidden_layer_sizes']
+            alpha=float(cfg.get('Alpha',0.001))
+            model=MLPClassifier(hidden_layer_sizes=hidden,activation='relu',solver='adam',alpha=alpha,
+                batch_size=32,learning_rate_init=0.001,max_iter=40,early_stopping=True,
+                validation_fraction=0.1,n_iter_no_change=5,random_state=seed,verbose=False)
+        t0=time.time(); model.fit(Xtr,y_train); seconds=time.time()-t0
+        prob=model.predict_proba(Xva)[:,1]
+        return model,vec,prob,seconds,None
+    # Keras family: reuse same architecture/hyperparameters, change only seed.
+    family_name=family
+    cfg_keras={'dropout':0.3,'optimizer':'adam','learning_rate':0.001,'embedding_dim':64,
+               'filters':64,'kernel_size':3,'lstm_units':32}
+    if best_row['Experiment_ID']=='E04':
+        cfg_keras['optimizer']=str(cfg.get('Optimizer','adam')).lower()
+    elif best_row['Experiment_ID']=='E05':
+        cfg_keras['learning_rate']=float(cfg.get('Learning_rate',0.001))
+    elif best_row['Experiment_ID']=='E06':
+        cfg_keras['dropout']=float(cfg.get('Dropout',0.3))
+    elif best_row['Experiment_ID']=='E07' and family_name=='BiLSTM':
+        pass
+    model,prob,seconds,hist=fit_keras(family_name,cfg_keras,seed)
+    return model,None,prob,seconds,hist
+
+seed_rows=[]
+seed_models={}
+for seed_value in [42,123,2026]:
+    model,vec,prob,seconds,hist=refit_selected_candidate(best_spec,seed_value)
+    pred=(prob>=0.5).astype(int)
+    met=calc_metrics(y_val,pred,prob)
+    seed_rows.append({'Seed':seed_value,'Model':best_spec['family'],'Macro_F1':met['Macro_F1'],
+                      'Recall_Negative':met['Recall_Negative'],'Accuracy':met['Accuracy'],
+                      'Training_seconds':seconds})
+    seed_models[seed_value]={'model':model,'vectorizer':vec,'probability':prob,'history':hist}
+seed_df=pd.DataFrame(seed_rows)
+display(seed_df)
+print('Rata-rata Macro F1:',seed_df.Macro_F1.mean())
+print('Simpangan baku Macro F1:',seed_df.Macro_F1.std(ddof=1))
+print('Model final menggunakan seed 42 yang telah ditetapkan sebelumnya.')
+final_candidate=seed_models[42]
+
+# %% Cell 41
+# Nilai tetap yang identik untuk perhitungan manual dan Keras.
+x_value=0.7
+w_value=1.2
+b_value=-0.4
+y_value=1.0
+z_manual=w_value*x_value+b_value
+a_manual=1.0/(1.0+np.exp(-z_manual))
+eps=1e-7
+loss_manual=-(y_value*np.log(np.clip(a_manual,eps,1-eps))+
+              (1-y_value)*np.log(np.clip(1-a_manual,eps,1-eps)))
+grad_z_manual=a_manual-y_value
+
+# Dense sigmoid dengan bobot dan bias yang sama.
+manual_keras_model=tf.keras.Sequential([layers.Input(shape=(1,)),layers.Dense(1,activation='sigmoid')])
+manual_keras_model.layers[-1].set_weights([np.array([[w_value]],dtype=np.float32),np.array([b_value],dtype=np.float32)])
+a_keras=float(manual_keras_model(np.array([[x_value]],dtype=np.float32),training=False).numpy().ravel()[0])
+y_tensor=tf.constant([[y_value]],dtype=tf.float32)
+z_tensor=tf.Variable([[z_manual]],dtype=tf.float32)
+with tf.GradientTape() as tape:
+    a_tensor=tf.sigmoid(z_tensor)
+    loss_tensor=tf.keras.losses.binary_crossentropy(y_tensor,a_tensor)
+    loss_keras=float(tf.reduce_mean(loss_tensor).numpy())
+grad_z_keras=float(tape.gradient(loss_tensor,z_tensor).numpy().ravel()[0])
+
+manual_keras_comparison=pd.DataFrame([
+ {'Besaran':'Logit z','Manual':z_manual,'Keras/Dense':float(np.log(a_keras/(1-a_keras))),'Selisih_absolut':abs(z_manual-float(np.log(a_keras/(1-a_keras))))},
+ {'Besaran':'Aktivasi sigmoid','Manual':a_manual,'Keras/Dense':a_keras,'Selisih_absolut':abs(a_manual-a_keras)},
+ {'Besaran':'Binary cross-entropy','Manual':loss_manual,'Keras/Dense':loss_keras,'Selisih_absolut':abs(loss_manual-loss_keras)},
+ {'Besaran':'Gradien terhadap z','Manual':grad_z_manual,'Keras/Dense':grad_z_keras,'Selisih_absolut':abs(grad_z_manual-grad_z_keras)}
+])
+display(manual_keras_comparison)
+print('Selisih loss manual-Keras:',abs(loss_manual-loss_keras))
+
+# %% Cell 42
+final_model = final_candidate['model']
+final_vectorizer = final_candidate['vectorizer']
+final_family = best_spec['family']
+if final_family not in ['Logistic Regression', 'MLP']:
+    final_vectorizer = text_vectorizer
+
+# %% Cell 43
+from sklearn.metrics import f1_score
+
+def predict_proba_val(model, vec, family, X_text):
+    if hasattr(model, 'predict_proba'):                      # model sklearn (LR/MLP)
+        return model.predict_proba(vec.transform(X_text))[:, 1]
+    seq = vec(tf.constant(X_text.tolist())).numpy()          # model Keras (CNN/BiLSTM)
+    return model.predict(seq, batch_size=BATCH_SIZE, verbose=0).ravel()
+
+prob_val_final = predict_proba_val(final_model, final_vectorizer, final_family, X_val)
+
+grid = np.arange(0.30, 0.71, 0.01)
+scores = [f1_score(y_val, (prob_val_final >= t).astype(int), average='macro') for t in grid]
+SELECTED_THRESHOLD = float(round(grid[int(np.argmax(scores))], 2))
+print('Threshold terpilih (validation, Macro F1):', SELECTED_THRESHOLD,
+      '| Macro F1:', round(max(scores), 4))
+
+# %% Cell 44
+# Akses label dan prediksi test baru dilakukan setelah model dan threshold dikunci.
+y_test=test_df.label.map(LABEL_MAP).to_numpy(dtype=np.int32)
+X_test=test_df.text.to_numpy(dtype=str)
+if final_family in ['Logistic Regression','MLP']:
+    preprocessing=best_spec['config'].get('Preprocessing','Mentah')
+    X_test_transformed=X_test if preprocessing=='Mentah' else np.array([normalize_informal_text(t) for t in X_test],dtype=str)
+    X_test_final=final_vectorizer.transform(X_test_transformed)
+    test_prob=final_model.predict_proba(X_test_final)[:,1]
+else:
+    X_test_seq=text_vectorizer(tf.constant(X_test)).numpy()
+    test_prob=final_model.predict(X_test_seq,batch_size=BATCH_SIZE,verbose=0).ravel()
+
+test_pred=(test_prob>=SELECTED_THRESHOLD).astype(int)
+test_metrics=calc_metrics(y_test,test_pred,test_prob)
+print('Metrik test final:')
+for k,v in test_metrics.items(): print(f'{k}: {v:.4f}' if pd.notna(v) else f'{k}: tidak tersedia')
+print('\nClassification report — TEST')
+print(classification_report(y_test,test_pred,labels=[0,1],target_names=CLASS_NAMES,zero_division=0))
+cm_test=confusion_matrix(y_test,test_pred,labels=[0,1])
+ConfusionMatrixDisplay(cm_test,display_labels=CLASS_NAMES).plot(cmap='Blues',values_format='d')
+plt.title(f'Confusion Matrix — Test ({best_key}, threshold={SELECTED_THRESHOLD:.2f})')
+plt.tight_layout(); plt.show()
+
+# %% Cell 45
+error_df=test_df.copy()
+error_df['Label aktual']=y_test
+error_df['Prediksi']=test_pred
+error_df['Probabilitas Positive']=test_prob
+error_df['Label aktual']=error_df['Label aktual'].map({0:'Negative',1:'Positive'})
+error_df['Prediksi']=error_df['Prediksi'].map({0:'Negative',1:'Positive'})
+error_df['Status']=np.where(error_df['Label aktual']==error_df['Prediksi'],'Benar','Salah')
+
+def error_hypothesis(text):
+    t=str(text).lower()
+    pos_terms=['bagus','baik','puas','mantap','suka','cepat','recommended']
+    neg_terms=['buruk','kecewa','rusak','lambat','tidak','kurang','jelek','cacat']
+    pos=[w for w in pos_terms if w in t]; neg=[w for w in neg_terms if w in t]
+    if pos and neg: return 'Sinyal kata campuran; periksa negasi dan konteks.'
+    if pos: return 'Ada petunjuk leksikal positif; periksa konteks/ironi.'
+    if neg: return 'Ada petunjuk leksikal negatif; periksa cakupan negasi.'
+    return 'Petunjuk sederhana tidak terdeteksi; periksa sinonim, typo, slang, dan konteks.'
+
+error_df['Hipotesis pemeriksaan']=error_df.text.apply(error_hypothesis)
+print('Contoh prediksi BENAR')
+display(error_df[error_df.Status=='Benar'][['text','Label aktual','Prediksi','Probabilitas Positive']].head(5))
+print('Contoh prediksi SALAH')
+display(error_df[error_df.Status=='Salah'][['text','Label aktual','Prediksi','Probabilitas Positive','Hipotesis pemeriksaan']].head(10))
+print('Jumlah salah:',int((error_df.Status=='Salah').sum()),'dari',len(error_df))
+
+# %% Cell 46
+# Lengkapi dua tabel yang belum pernah dibuat di sel sebelumnya
+results_df = pd.DataFrame(experiment_rows)
+
+# Rencana eksperimen: identitas dan konfigurasi tiap varian (tanpa kolom hasil)
+kolom_hasil = ['Accuracy', 'Macro_F1', 'Recall_Negative', 'Precision_Negative',
+               'Precision_macro', 'Recall_macro', 'ROC_AUC',
+               'Training_seconds', 'Parameter_count']
+config_table = results_df.drop(columns=kolom_hasil)
+
+# E09: analisis threshold pada VALIDATION (grid sama dengan pemilihan threshold)
+baris = []
+for t in np.arange(0.30, 0.71, 0.01):
+    pred = (prob_val_final >= t).astype(int)
+    baris.append({'Threshold': round(float(t), 2),
+                  **calc_metrics(y_val, pred, prob_val_final)})
+threshold_df = pd.DataFrame(baris)
+
+# Simpan seluruh hasil
+OUT_DIR = Path('stage4_outputs')
+OUT_DIR.mkdir(exist_ok=True)
+
+results_df.to_csv(OUT_DIR/'stage4_E01_E07_validation_experiments.csv', index=False)
+seed_df.to_csv(OUT_DIR/'stage4_E08_seed_variation.csv', index=False)
+seed_summary = pd.DataFrame([{
+    'Macro_F1_mean': seed_df.Macro_F1.mean(),
+    'Macro_F1_std': seed_df.Macro_F1.std(ddof=1),
+    'Recall_Negative_mean': seed_df.Recall_Negative.mean(),
+    'Accuracy_mean': seed_df.Accuracy.mean()}])
+seed_summary.to_csv(OUT_DIR/'stage4_E08_seed_summary.csv', index=False)
+config_table.to_csv(OUT_DIR/'stage4_experiment_plan.csv', index=False)
+threshold_df.to_csv(OUT_DIR/'stage4_E09_threshold_analysis.csv', index=False)
+manual_keras_comparison.to_csv(OUT_DIR/'stage4_E10_manual_vs_keras.csv', index=False)
+pd.DataFrame([test_metrics]).assign(
+    Model=best_key, Threshold=SELECTED_THRESHOLD, Seed=42
+).to_csv(OUT_DIR/'stage4_final_test_metrics.csv', index=False)
+error_df.to_csv(OUT_DIR/'stage4_test_predictions_and_errors.csv', index=False)
+pd.DataFrame(cm_test, index=CLASS_NAMES, columns=CLASS_NAMES).to_csv(
+    OUT_DIR/'stage4_test_confusion_matrix.csv')
+comparison_df.to_csv(OUT_DIR/'stage4_before_after_deltas.csv', index=False)
+
+config_final = {
+    'selected_experiment': best_key, 'family': final_family, 'seed': 42,
+    'threshold': SELECTED_THRESHOLD, 'selection_metric': 'Macro F1 validation',
+    'input': 'text', 'target': 'label', 'label_map': LABEL_MAP,
+    'test_evaluated_once_after_selection': True, 'test_used_for_tuning': False,
+    'split_source': 'Tahap 2 grouped by Product Name'}
+with open(OUT_DIR/'stage4_selected_config.json', 'w', encoding='utf-8') as f:
+    json.dump(config_final, f, ensure_ascii=False, indent=2)
+
+if final_family in ['Logistic Regression', 'MLP']:
+    joblib.dump(final_vectorizer, OUT_DIR/'selected_tfidf_vectorizer.joblib')
+    joblib.dump(final_model, OUT_DIR/'selected_model.joblib')
+else:
+    final_model.save(OUT_DIR/'selected_model.keras')
+    vectorizer_export = models.Sequential(
+        [layers.Input(shape=(1,), dtype=tf.string), text_vectorizer])
+    vectorizer_export.save(OUT_DIR/'selected_text_vectorizer.keras')
+
+zip_path = 'Tahap_4_Hasil_Eksperimen.zip'
+with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+    for path in OUT_DIR.rglob('*'):
+        if path.is_file():
+            zf.write(path, arcname=str(path))
+print('Arsip hasil:', zip_path)
+for p in sorted(OUT_DIR.iterdir()):
+    print('-', p.name)
+
+# %% Cell 47
+from google.colab import files
+files.download('Tahap_4_Hasil_Eksperimen.zip')
+
+# %% Cell 48
+#TAHAP 5
+
+# %% Cell 49
+from pathlib import Path
+import zipfile, json, math, warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+SEED = 42
+np.random.seed(SEED)
+BASE_DIR = Path('.')
+STAGE4_DIR = BASE_DIR / 'stage4_outputs'
+STAGE4_ZIP = BASE_DIR / 'Tahap_4_Hasil_Eksperimen.zip'
+AUDIT_FILE = BASE_DIR / 'prdect_id_clean_audited.csv'
+
+print('Siapkan file Tahap 4: Tahap_4_Hasil_Eksperimen.zip')
+print('Opsional: prdect_id_clean_audited.csv dari Tahap 2 untuk analisis kategori.')
+
+# %% Cell 50
+try:
+    from google.colab import files
+    if not STAGE4_ZIP.exists():
+        uploaded = files.upload()
+        print('File yang diunggah:', list(uploaded.keys()))
+    if not AUDIT_FILE.exists():
+        print('Opsional: unggah prdect_id_clean_audited.csv untuk analisis kategori.')
+except Exception:
+    print('Di luar Colab: letakkan file ZIP Tahap 4 di direktori kerja notebook.')
+
+assert STAGE4_ZIP.exists(), 'Arsip Tahap 4 belum ditemukan. Unggah Tahap_4_Hasil_Eksperimen.zip.'
+with zipfile.ZipFile(STAGE4_ZIP, 'r') as zf:
+    zf.extractall(BASE_DIR)
+assert (STAGE4_DIR / 'stage4_final_test_metrics.csv').exists()
+assert (STAGE4_DIR / 'stage4_test_confusion_matrix.csv').exists()
+assert (STAGE4_DIR / 'stage4_selected_config.json').exists()
+print('Artefak Tahap 4 berhasil dimuat.')
+
+# %% Cell 51
+test_metrics_df = pd.read_csv(STAGE4_DIR / 'stage4_final_test_metrics.csv')
+cm_df = pd.read_csv(STAGE4_DIR / 'stage4_test_confusion_matrix.csv', index_col=0)
+with open(STAGE4_DIR / 'stage4_selected_config.json', encoding='utf-8') as f:
+    selected_config = json.load(f)
+
+print('Konfigurasi final:')
+display(pd.DataFrame([selected_config]))
+print('Metrik test final:')
+display(test_metrics_df)
+print('Confusion matrix test: baris = aktual, kolom = prediksi')
+display(cm_df)
+
+required_labels = ['Negative', 'Positive']
+assert all(x in cm_df.index for x in required_labels) and all(x in cm_df.columns for x in required_labels), 'Label confusion matrix tidak sesuai.'
+cm = cm_df.loc[required_labels, required_labels].to_numpy(dtype=int)
+assert cm.shape == (2, 2) and cm.sum() > 0
+
+# Definisikan Negative sebagai kejadian/keluhan yang ingin ditangkap.
+# Baris aktual Negative: prediksi Negative = keluhan tertangkap; prediksi Positive = keluhan terlewat.
+true_negative_review_caught = int(cm[0, 0])
+negative_review_missed = int(cm[0, 1])
+positive_review_flagged = int(cm[1, 0])
+positive_review_correct = int(cm[1, 1])
+recall_negative_test = true_negative_review_caught / max(1, true_negative_review_caught + negative_review_missed)
+false_positive_rate_test = positive_review_flagged / max(1, positive_review_flagged + positive_review_correct)
+precision_negative_test = true_negative_review_caught / max(1, true_negative_review_caught + positive_review_flagged)
+
+print(f'Recall Negative (test) = {recall_negative_test:.4f}')
+print(f'False-positive rate untuk alarm Negative (test) = {false_positive_rate_test:.4f}')
+print(f'Precision Negative (test) = {precision_negative_test:.4f}')
+print('Jumlah keluhan negatif yang terlewat pada test =', negative_review_missed)
+
+# %% Cell 52
+test_summary = pd.DataFrame([
+    {'Komponen':'Keluhan negatif tertangkap','Jumlah':true_negative_review_caught},
+    {'Komponen':'Keluhan negatif terlewat','Jumlah':negative_review_missed},
+    {'Komponen':'Alarm palsu (ulasan positif ditandai negatif)','Jumlah':positive_review_flagged},
+    {'Komponen':'Ulasan positif dikenali benar','Jumlah':positive_review_correct},
+])
+display(test_summary)
+
+plt.figure(figsize=(6, 5))
+plt.imshow(cm, interpolation='nearest')
+plt.title('Confusion Matrix Test — Tahap 4')
+plt.xticks([0,1], ['Prediksi Negative','Prediksi Positive'], rotation=15)
+plt.yticks([0,1], ['Aktual Negative','Aktual Positive'])
+for i in range(2):
+    for j in range(2):
+        plt.text(j, i, str(cm[i,j]), ha='center', va='center')
+plt.xlabel('Prediksi'); plt.ylabel('Label aktual'); plt.tight_layout(); plt.show()
+
+# %% Cell 53
+config_threshold = selected_config.get('threshold', np.nan)
+triage_rule = f'P(Negative) >= {1-float(config_threshold):.2f}' if pd.notna(config_threshold) else 'Gunakan threshold final E09 yang tercatat di konfigurasi Tahap 4.'
+triage_decision = pd.DataFrame([
+    ['Pengguna','Tim layanan pelanggan / pengelola toko'],
+    ['Keluaran','Probabilitas ulasan Negative'],
+    ['Aturan prioritas',triage_rule],
+    ['Tindakan','Verifikasi manusia; baca dan balas ulasan prioritas'],
+    ['KPI rancangan','Median waktu respons (jam/minggu); % keluhan direspons'],
+    ['Risiko false negative','Keluhan tidak masuk antrean prioritas; masalah terlambat ditangani'],
+    ['Risiko false positive','Waktu petugas terpakai untuk ulasan yang sebenarnya positif'],
+], columns=['Elemen','Rancangan'])
+display(triage_decision)
+
+# %% Cell 54
+category_decision = pd.DataFrame([
+    ['Pengguna','Manajer kategori / pemilik toko'],
+    ['Keluaran','Proporsi prediksi Negative per kategori per periode'],
+    ['Aturan peringatan pilot','Minimal 30 ulasan/periode dan kenaikan >= 5 poin persentase dari baseline kategori'],
+    ['Tindakan','Verifikasi sampel; investigasi kualitas, pengiriman, deskripsi, atau layanan'],
+    ['KPI rancangan','Waktu deteksi masalah (hari); laju Negative per kategori per minggu/bulan'],
+    ['Risiko false negative','Peningkatan keluhan tidak terdeteksi tepat waktu'],
+    ['Risiko false positive','Peringatan palsu dan investigasi yang tidak diperlukan'],
+], columns=['Elemen','Rancangan'])
+display(category_decision)
+
+# Analisis kategori hanya jika file audit tersedia. Hasil merupakan ringkasan sampel dataset,
+# bukan tren waktu dan bukan evaluasi dampak bisnis.
+if AUDIT_FILE.exists():
+    audit_df = pd.read_csv(AUDIT_FILE)
+    print('Kolom audit tersedia:', audit_df.columns.tolist())
+    if {'Category','Customer Review'}.issubset(audit_df.columns):
+        # Tampilkan distribusi kategori dan prevalensi label dataset sebagai konteks sampel.
+        if 'Sentiment' in audit_df.columns:
+            category_sample = (audit_df.groupby('Category')
+                .agg(Jumlah_Ulasan=('Sentiment','size'),
+                     Proporsi_Label_Negative=('Sentiment',lambda s: (s=='Negative').mean()))
+                .reset_index())
+            category_sample = category_sample.sort_values('Jumlah_Ulasan', ascending=False)
+            display(category_sample.head(20))
+            print('Catatan: proporsi ini adalah distribusi label dataset, bukan hasil pemantauan periode atau prevalensi pasar.')
+    else:
+        print('Kolom Category atau Customer Review tidak ditemukan; analisis kategori dilewati.')
+else:
+    print('File audit Tahap 2 tidak tersedia. Analisis kategori per periode tetap menjadi rancangan operasional.')
+
+# %% Cell 55
+capacity_decision = pd.DataFrame([
+    ['Pengguna','Pemimpin tim layanan'],
+    ['Keluaran','Jumlah prediksi Negative per periode'],
+    ['Aturan','Jam tinjauan = jumlah antrean x menit rata-rata per ulasan / 60'],
+    ['Tindakan','Menetapkan jumlah petugas atau jam kerja; menyesuaikan dengan antrean aktual'],
+    ['KPI rancangan','Antrean tertunda (ulasan); utilisasi petugas (%)'],
+    ['Risiko false negative','Beban kerja diperkirakan terlalu rendah; antrean menumpuk'],
+    ['Risiko false positive','Kapasitas berlebih dan biaya tenaga kerja meningkat'],
+], columns=['Elemen','Rancangan'])
+display(capacity_decision)
+
+# %% Cell 56
+N_REVIEWS = 1000                 # asumsi: 1.000 ulasan per periode
+PREVALENCE_SCENARIOS = [0.10, 0.05]  # asumsi: 10% (dasar), 5% (alternatif)
+AVG_REVIEW_MINUTES = 3.0         # asumsi: 3 menit untuk membaca/verifikasi satu ulasan
+
+scenario_rows = []
+for p in PREVALENCE_SCENARIOS:
+    caught = N_REVIEWS * p * recall_negative_test
+    missed = N_REVIEWS * p * (1 - recall_negative_test)
+    false_alarms = N_REVIEWS * (1 - p) * false_positive_rate_test
+    workload = caught + false_alarms
+    precision = (p * recall_negative_test) / max(1e-12, (p * recall_negative_test + (1-p) * false_positive_rate_test))
+    review_hours = workload * AVG_REVIEW_MINUTES / 60
+    scenario_rows.append({
+        'Skenario':'Dasar' if p == 0.10 else 'Alternatif',
+        'Volume_ulasan_asumsi':N_REVIEWS,
+        'Prevalensi_Negative_asumsi':p,
+        'Recall_Negative_test':recall_negative_test,
+        'FPR_alarm_Negative_test':false_positive_rate_test,
+        'Keluhan_tertangkap_estimasi':caught,
+        'Keluhan_terlewat_estimasi':missed,
+        'Alarm_palsu_estimasi':false_alarms,
+        'Beban_baca_estimasi':workload,
+        'Precision_estimasi':precision,
+        'Jam_tinjauan_asumsi':review_hours,
+    })
+scenario_df = pd.DataFrame(scenario_rows)
+display(scenario_df.style.format({
+    'Prevalensi_Negative_asumsi':'{:.1%}', 'Recall_Negative_test':'{:.3f}',
+    'FPR_alarm_Negative_test':'{:.3f}', 'Precision_estimasi':'{:.3f}',
+    'Keluhan_tertangkap_estimasi':'{:.1f}', 'Keluhan_terlewat_estimasi':'{:.1f}',
+    'Alarm_palsu_estimasi':'{:.1f}', 'Beban_baca_estimasi':'{:.1f}',
+    'Jam_tinjauan_asumsi':'{:.1f}'
+}))
+
+# %% Cell 57
+prevalence_grid = np.linspace(0.01, 0.60, 60)
+precision_grid = (prevalence_grid * recall_negative_test) / np.maximum(
+    1e-12, prevalence_grid * recall_negative_test + (1-prevalence_grid) * false_positive_rate_test)
+sensitivity_df = pd.DataFrame({'Prevalensi_Negative':prevalence_grid,'Precision_estimasi':precision_grid})
+plt.figure(figsize=(8,5))
+plt.plot(sensitivity_df['Prevalensi_Negative']*100, sensitivity_df['Precision_estimasi'], label='Precision estimasi')
+for p in PREVALENCE_SCENARIOS:
+    pr = (p*recall_negative_test)/max(1e-12,p*recall_negative_test+(1-p)*false_positive_rate_test)
+    plt.scatter([p*100],[pr], label=f'Prevalensi {p:.0%}')
+plt.xlabel('Asumsi prevalensi ulasan Negative (%)'); plt.ylabel('Precision estimasi')
+plt.title('Sensitivitas Precision terhadap Prevalensi')
+plt.ylim(0,1.02); plt.grid(alpha=.25); plt.legend(); plt.tight_layout(); plt.show()
+
+print('Interpretasi: pada FPR yang sama, penurunan prevalensi umumnya menurunkan precision karena proporsi alarm palsu menjadi lebih besar.')
+
+# %% Cell 58
+threshold_path = STAGE4_DIR / 'stage4_E09_threshold_analysis.csv'
+if threshold_path.exists():
+    threshold_val_df = pd.read_csv(threshold_path)
+    display(threshold_val_df)
+    # Kolom E09 menyimpan Recall_Negative dan Precision_Negative, tetapi FPR perlu
+    # dihitung dari confusion matrix validation bila tersedia. Tanpa FPR, jangan mengarangnya.
+    if 'False_Positive_Rate_Negative' in threshold_val_df.columns:
+        for p in PREVALENCE_SCENARIOS:
+            threshold_val_df[f'Precision_simulasi_p{int(p*100)}'] = (
+                p*threshold_val_df['Recall_Negative'] /
+                (p*threshold_val_df['Recall_Negative'] + (1-p)*threshold_val_df['False_Positive_Rate_Negative']).clip(lower=1e-12)
+            )
+        display(threshold_val_df)
+    else:
+        print('File E09 tidak memuat FPR. Tabel threshold ditampilkan sebagai hasil validation; simulasi precision per threshold tidak dihitung agar tidak mengarang FPR.')
+else:
+    print('File E09 tidak ditemukan. Sensitivitas threshold tidak tersedia; gunakan hasil E09 dari Tahap 4.')
+
+# %% Cell 59
+decision_matrix = pd.DataFrame([
+    {
+        'Keputusan':'1. Triase ulasan negatif',
+        'Pemilik keputusan':'Tim layanan pelanggan / pengelola toko',
+        'Keluaran model':'Probabilitas Negative',
+        'Aturan':'Probabilitas >= threshold E09 masuk antrean prioritas',
+        'Tindakan':'Verifikasi dan balas oleh manusia',
+        'KPI':'Median waktu respons (jam); % keluhan direspons',
+        'Risiko FN':'Keluhan terlewat',
+        'Risiko FP':'Waktu petugas terbuang'
+    },
+    {
+        'Keputusan':'2. Pemantauan kategori',
+        'Pemilik keputusan':'Manajer kategori / pemilik toko',
+        'Keluaran model':'Proporsi prediksi Negative per kategori/periode',
+        'Aturan':'Peringatan jika naik dari baseline dan jumlah minimum terpenuhi',
+        'Tindakan':'Investigasi sampel ulasan dan penyebab potensial',
+        'KPI':'Waktu deteksi (hari); laju Negative (%)',
+        'Risiko FN':'Masalah terlambat diketahui',
+        'Risiko FP':'Peringatan/investigasi palsu'
+    },
+    {
+        'Keputusan':'3. Perencanaan kapasitas',
+        'Pemilik keputusan':'Pemimpin tim layanan',
+        'Keluaran model':'Jumlah prediksi Negative per periode',
+        'Aturan':'Jam tinjauan = antrean x menit rata-rata / 60',
+        'Tindakan':'Alokasi petugas dan jam kerja',
+        'KPI':'Antrean tertunda; utilisasi petugas (%)',
+        'Risiko FN':'Kapasitas kurang',
+        'Risiko FP':'Kapasitas berlebih'
+    }
+])
+display(decision_matrix)
+
+# %% Cell 60
+OUT5 = Path('stage5_outputs')
+OUT5.mkdir(exist_ok=True)
+
+pd.DataFrame([{
+    'Selected_model': selected_config.get('selected_experiment'),
+    'Model_family': selected_config.get('family'),
+    'Threshold': selected_config.get('threshold'),
+    'Recall_Negative_test': recall_negative_test,
+    'FPR_alarm_Negative_test': false_positive_rate_test,
+    'Precision_Negative_test': precision_negative_test,
+    'Test_confusion_matrix_TN_event': true_negative_review_caught,
+    'Test_confusion_matrix_FN_event': negative_review_missed,
+    'Test_confusion_matrix_FP_event': positive_review_flagged,
+    'Test_confusion_matrix_TN_event_control': positive_review_correct,
+}]).to_csv(OUT5/'stage5_test_metrics_for_business.csv', index=False)
+scenario_df.to_csv(OUT5/'stage5_simulation_scenarios.csv', index=False)
+sensitivity_df.to_csv(OUT5/'stage5_prevalence_sensitivity.csv', index=False)
+decision_matrix.to_csv(OUT5/'stage5_business_decision_matrix.csv', index=False)
+triage_decision.to_csv(OUT5/'stage5_decision1_triage.csv', index=False)
+category_decision.to_csv(OUT5/'stage5_decision2_category_monitoring.csv', index=False)
+capacity_decision.to_csv(OUT5/'stage5_decision3_capacity.csv', index=False)
+if 'category_sample' in globals():
+    category_sample.to_csv(OUT5/'stage5_category_sample_context.csv', index=False)
+if 'threshold_val_df' in globals():
+    threshold_val_df.to_csv(OUT5/'stage5_validation_threshold_sensitivity.csv', index=False)
+
+summary = {
+    'stage': 5,
+    'selected_model': selected_config.get('selected_experiment'),
+    'threshold': selected_config.get('threshold'),
+    'recall_negative_test': float(recall_negative_test),
+    'false_positive_rate_alarm_negative_test': float(false_positive_rate_test),
+    'precision_negative_test': float(precision_negative_test),
+    'scenario_prevalence_assumptions': PREVALENCE_SCENARIOS,
+    'scenario_volume_assumption': N_REVIEWS,
+    'business_kpis_are_design_not_measured_impact': True,
+    'test_used_for_model_selection': False
+}
+with open(OUT5/'stage5_summary.json','w',encoding='utf-8') as f:
+    json.dump(summary,f,ensure_ascii=False,indent=2)
+
+zip_out = 'Tahap_5_Hasil_Analisis_Bisnis.zip'
+with zipfile.ZipFile(zip_out,'w',zipfile.ZIP_DEFLATED) as zf:
+    for fp in OUT5.rglob('*'):
+        if fp.is_file(): zf.write(fp,arcname=str(fp))
+print('Selesai. Arsip hasil:', zip_out)
+print('Isi output:')
+for fp in sorted(OUT5.iterdir()): print('-',fp.name)
+try:
+    from google.colab import files
+    files.download(zip_out)
+except Exception:
+    print('Ambil file ZIP dari direktori kerja notebook.')
+
+# %% Cell 61
+#TAHAP 6
+
+# %% Cell 62
+import pandas as pd
+from IPython.display import display
+
+trends = pd.DataFrame([
+    ["Generative AI dan Large Language Model", "Menghasilkan teks, ringkasan, atau jawaban.", "Dapat menjadi opsi untuk merangkum keluhan; berbeda dari klasifikasi terawasi yang menjadi inti proyek.", "Tunda"],
+    ["Agentic AI", "Merencanakan dan menjalankan beberapa langkah dengan alat.", "Belum diperlukan untuk klasifikasi; tindakan otomatis berpotensi dilakukan tanpa persetujuan.", "Hindari untuk tindakan otomatis"],
+    ["Explainable dan Responsible AI", "Menyediakan penjelasan, akuntabilitas, evaluasi keadilan, dan pengawasan.", "Mendukung transparansi alasan triase dan evaluasi keterbatasan model.", "Adopsi"],
+    ["AutoML", "Mengotomatisasi pemilihan algoritma dan penyetelan hyperparameter.", "Dapat mempercepat eksperimen, tetapi tidak menggantikan pemeriksaan kebocoran, kualitas label, dan validasi.", "Uji terbatas"],
+    ["MLOps dan deployment", "Mengelola versi, rilis, pemantauan, dan pemulihan model.", "Diperlukan jika prototipe berkembang menjadi layanan triase yang digunakan secara rutin.", "Uji terbatas"],
+    ["Federated Learning dan privasi", "Melatih model lintas sumber tanpa memusatkan data mentah.", "Belum menjadi kebutuhan karena dataset penelitian bersifat publik dan tidak memerlukan pelatihan lintas pemilik data.", "Tunda"],
+    ["Edge AI", "Menjalankan inferensi dekat sumber data/perangkat.", "Tidak menjadi prioritas karena klasifikasi teks dapat dilakukan pada server dan tidak memiliki batas latensi perangkat yang ketat.", "Tunda"],
+    ["Foundation Model dan Transformer", "Model pralatih berskala besar yang memanfaatkan mekanisme attention.", "Berpotensi memahami konteks dan variasi bahasa lebih baik, tetapi memerlukan evaluasi biaya, lisensi, dan manfaat tambahan.", "Uji terbatas offline"],
+], columns=["Area tren", "Inti teknologi", "Kaitan dengan proyek", "Rekomendasi awal (opini analitis)"])
+display(trends)
+
+# %% Cell 63
+deep_trends = pd.DataFrame([
+    ["Explainable dan Responsible AI", "Penjelasan kata berbobot, kartu model, audit kelompok, dan tinjauan manusia.", "Keputusan triase perlu dipahami dan dapat dipertanggungjawabkan.", "Kepercayaan petugas dan audit lebih mudah.", "Rendah–sedang: data dan model yang ada, analis, prosedur audit.", "Penjelasan dapat disalahartikan sebagai sebab-akibat.", "Tinggi", "Adopsi"],
+    ["MLOps dan pemantauan", "Versi model/dataset, pencatatan, evaluasi berkala, deteksi drift, rollback.", "Kinerja dapat berubah ketika bahasa dan distribusi ulasan berubah.", "Masalah terdeteksi lebih awal dan pemeliharaan lebih terstruktur.", "Sedang: infrastruktur pencatatan, jadwal evaluasi, petugas.", "Tanpa label baru, pemantauan performa tidak dapat memastikan akurasi.", "Sedang", "Uji terbatas"],
+    ["Foundation Model dan Transformer", "Model pralatih bahasa Indonesia yang disesuaikan untuk klasifikasi.", "Representasi sederhana mungkin gagal menangkap konteks kompleks.", "Potensi peningkatan pada konteks, negasi, dan bahasa informal.", "Tinggi: komputasi, keahlian, biaya inferensi, pemeriksaan lisensi.", "Bias, privasi, biaya, dan interpretabilitas.", "Sedang", "Uji terbatas offline"],
+], columns=["Tren", "Konsep", "Masalah yang ditangani", "Nilai bisnis potensial", "Kebutuhan", "Risiko utama", "Kesiapan (opini)", "Rekomendasi (opini)"])
+display(deep_trends)
+
+# %% Cell 64
+likelihood = ["Rendah", "Sedang", "Tinggi"]
+impact = ["Rendah", "Sedang", "Tinggi"]
+
+def risk_level(l, i):
+    # Skala kualitatif 1–3; aturan eksplisit agar dua nilai tinggi menghasilkan risiko tinggi.
+    score = {"Rendah": 1, "Sedang": 2, "Tinggi": 3}
+    s = score[l] + score[i]
+    if l == "Tinggi" and i == "Tinggi":
+        return "Tinggi"
+    if s <= 3:
+        return "Rendah"
+    if s <= 4:
+        return "Sedang"
+    return "Tinggi"
+
+risk_matrix = pd.DataFrame(
+    [[risk_level(l, i) for i in impact] for l in likelihood],
+    index=[f"Kemungkinan {x}" for x in likelihood],
+    columns=[f"Dampak {x}" for x in impact]
+)
+display(risk_matrix)
+
+# %% Cell 65
+threats = pd.DataFrame([
+    ["Data poisoning", "Data latih dan label", "Ulasan palsu atau label menyesatkan ikut digunakan saat pelatihan ulang.", "Tinggi", "Sedang", "Tinggi", "Validasi sumber/label, provenance, tinjauan sampel, deteksi anomali, larangan pelatihan ulang otomatis.", "Sedang"],
+    ["Evasion/adversarial text", "Model dan proses triase", "Keluhan disamarkan melalui variasi ejaan, sarkasme, atau emoji agar salah diklasifikasikan.", "Sedang", "Sedang", "Sedang", "Uji ketahanan variasi ejaan, normalisasi yang terdokumentasi, pemantauan, dan fallback manusia.", "Sedang"],
+    ["Model theft", "Bobot dan vectorizer", "Artefak disalin dari repositori publik atau endpoint yang tidak terlindungi.", "Sedang", "Rendah", "Rendah", "Batasi publikasi artefak, kontrol akses, dan pembatasan laju endpoint.", "Rendah"],
+    ["Model inversion/privacy inference", "Data latih", "Permintaan berulang digunakan untuk menyimpulkan informasi dari data pelatihan.", "Rendah", "Rendah", "Rendah", "Minimasi data, batasi query, jangan tampilkan teks latih melalui antarmuka eksternal.", "Rendah"],
+    ["Prompt injection (jika LLM ditambahkan)", "Modul LLM dan alat", "Teks ulasan berisi instruksi yang memanipulasi ringkasan atau tindakan.", "Rendah", "Sedang", "Rendah", "Pisahkan instruksi dan data, batasi alat, validasi keluaran, wajibkan persetujuan manusia.", "Rendah"],
+    ["Penyalahgunaan API", "Endpoint dan layanan", "Permintaan masif atau akses tanpa izin mengganggu layanan.", "Sedang", "Sedang", "Sedang", "Autentikasi, otorisasi, kuota, logging, dan rotasi rahasia.", "Rendah–Sedang"],
+    ["Kerentanan rantai pasok", "Pustaka, dataset, model", "Paket rentan atau dataset/model berubah tanpa verifikasi.", "Sedang", "Sedang", "Sedang", "Kunci versi, gunakan sumber resmi, verifikasi DOI/lisensi/hash, dan tinjau pembaruan.", "Sedang"],
+    ["Risiko Generative AI (jika digunakan)", "Ringkasan/balasan", "Halusinasi atau kebocoran konteks dalam ringkasan/balasan.", "Sedang", "Sedang", "Sedang", "Hindari data sensitif, tinjauan manusia, evaluasi keluaran, dan kebijakan penggunaan.", "Sedang"],
+    ["Paparan privasi", "Teks ulasan dan repositori", "Informasi pribadi atau tautan terbawa ke repositori publik.", "Sedang", "Sedang", "Sedang", "Audit privasi, bersihkan keluaran, pisahkan rahasia, dan batasi akses.", "Rendah"],
+], columns=["Ancaman", "Aset", "Skenario", "Kemungkinan", "Dampak", "Risiko awal", "Kontrol defensif", "Risiko sisa"])
+display(threats)
+
+# %% Cell 66
+mitigations = pd.DataFrame([
+    ["1. Integritas data dan label", "Data publik dapat dimanipulasi; kesalahan data/label merambat ke model dan keputusan triase.", "Terapkan pemeriksaan sumber, versi, label, audit sampel, dan persetujuan sebelum data dipakai untuk pelatihan ulang.", "Pemilik data dan pemilik model", "Sebelum setiap rilis model"],
+    ["2. Kontrol akses, rahasia, dan dependensi", "Notebook, repositori, dan artefak akan diperiksa/dibagikan; kebocoran token atau dependensi rentan dapat mengekspos proyek.", "Jangan simpan token di notebook; gunakan secret manager; batasi izin repositori; kunci versi paket; tinjau dependensi.", "Pemilik repositori dan penanggung jawab keamanan", "Sebelum publikasi dan setiap pembaruan"],
+], columns=["Prioritas", "Alasan", "Tindakan mitigasi", "Penanggung jawab", "Waktu penerapan"])
+display(mitigations)
+
+# %% Cell 67
+responsible_ai = pd.DataFrame([
+    ["Validitas dan keandalan", "Evaluasi menggunakan split berbasis produk; laporkan metrik test dan keterbatasan generalisasi.", "Metrik test, confusion matrix, evaluasi ulang berkala."],
+    ["Keadilan", "Bandingkan performa menurut kategori, panjang teks, dan ragam bahasa jika jumlah sampel memadai. Tiga kategori tidak memiliki ulasan negatif; anotator berbeda per kategori, sehingga perbandingan dapat dipengaruhi komposisi dan proses anotasi.", "Macro F1/Recall Negative per kelompok dengan jumlah sampel dan interval ketidakpastian."],
+    ["Transparansi dan keterjelasan", "Sediakan kartu model dan kata berbobot Logistic Regression; jelaskan bahwa bobot bukan sebab-akibat.", "Kartu model, daftar fitur, versi data/model, catatan eksperimen."],
+    ["Privasi", "Dataset bersifat publik, tetapi teks bebas tetap dapat memuat informasi pribadi. Audit sebelumnya menemukan satu baris mengandung URL; jangan mengasumsikan seluruh teks bebas risiko.", "Hasil audit privasi, minimasi data, pembersihan keluaran."],
+    ["Akuntabilitas dan pengawasan manusia", "Petugas dapat memeriksa, mengoreksi, dan mengesampingkan prediksi. Tidak ada sanksi atau label permanen otomatis.", "Log keputusan, jalur koreksi label, persetujuan sebelum tindakan."],
+    ["Keamanan dan ketahanan", "Uji variasi ejaan, input ekstrem, akses, dependensi, serta proses rollback.", "Hasil uji ketahanan, log insiden, catatan versi dan rollback."],
+], columns=["Prinsip", "Penerapan pada proyek", "Bukti/indikator yang perlu disimpan"])
+display(responsible_ai)
+
+# %% Cell 68
+governance = pd.DataFrame([
+    ["Pemilik data", "Menjaga sumber, kualitas, provenance, akses, dan perubahan dataset."],
+    ["Pemilik model", "Menyetujui eksperimen, evaluasi, versi model, threshold, dan rilis."],
+    ["Petugas tinjauan", "Memverifikasi ulasan, mengoreksi kesalahan, dan menentukan tindak lanjut."],
+    ["Penanggung jawab keamanan", "Mengelola akses, rahasia, dependensi, logging, dan respons insiden."],
+], columns=["Peran", "Tanggung jawab"])
+display(governance)
+
+procedures = pd.DataFrame([
+    ["Persetujuan rilis", "Model baru hanya dirilis setelah evaluasi, tinjauan risiko, dan persetujuan pemilik model."],
+    ["Pengendalian data", "Setiap perubahan dataset dicatat; label baru diperiksa sebelum pelatihan ulang."],
+    ["Pencatatan keputusan", "Simpan versi model, threshold, probabilitas, hasil tinjauan manusia, dan tindakan."],
+    ["Evaluasi ulang", "Lakukan evaluasi terjadwal dan saat ada perubahan besar pola ulasan atau proses."],
+    ["Respons insiden", "Deteksi, tahan akses/layanan terdampak, pulihkan versi aman, laporkan, dan lakukan perbaikan."],
+], columns=["Prosedur", "Langkah minimum"])
+display(procedures)
 
